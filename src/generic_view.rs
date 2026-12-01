@@ -6,8 +6,8 @@ use crate::{
     Details, GENERIC_DETAILS_HINTS, GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS,
     HOP_HINTS, HOP_HINTS_NS, Hints, Item, ListKind, ListView, MetricsState, NODE_DETAILS_HINTS,
     NODE_HINTS, PodFilter, ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS, SCALE_HINTS_NS,
-    WORKLOAD_HINTS, WORKLOAD_HINTS_NS, YAML_HINTS, created_secs, created_text, field, labels_of,
-    render_details, render_list, status_span, visible_items,
+    SERVICE_HINTS, SERVICE_HINTS_NS, WORKLOAD_HINTS, WORKLOAD_HINTS_NS, YAML_HINTS, created_secs,
+    created_text, field, labels_of, render_details, render_list, status_span, visible_items,
     yaml_view::{Outcome, YamlView},
 };
 use crate::{net_panes, nodes, panes};
@@ -27,7 +27,7 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph, TableState},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -52,7 +52,8 @@ pub enum Action {
     Command,       // open the `:` picker
     PickNamespace, // open the namespace picker
     Copy(String),
-    Delete(String), // list key
+    Delete(String),      // list key
+    PortForward(String), // list key of a Service: opens the ports popup
     Edit(String),
     Scale(String),   // list key: ask for a replica count
     Restart(String), // list key: ask to roll the pods
@@ -87,7 +88,8 @@ pub struct GenericView {
     viewing: Option<String>,
     yaml: Option<YamlView>,
     typing: bool,
-    pub filter: Option<Filter>, // set when this list is a drill-down
+    pub filter: Option<Filter>,     // set when this list is a drill-down
+    pub forwarded: HashSet<String>, // list keys with a port forward, set by the main loop
 }
 
 impl Drop for GenericView {
@@ -146,6 +148,7 @@ fn dyn_item(
         } else {
             o.name_any()
         },
+        forwarded: false,
         status: match (nodes, workload) {
             (Some(_), _) => nodes::status(o),
             (_, Some(w)) => panes::status(w, o),
@@ -282,6 +285,7 @@ impl GenericView {
             yaml: None,
             typing: false,
             filter: None,
+            forwarded: HashSet::new(),
         }
     }
 
@@ -313,7 +317,13 @@ impl GenericView {
             .state()
             .iter()
             .filter(keep)
-            .map(|o| dyn_item(o, all, counts.as_ref(), panes::kind_of(&self.info)))
+            .map(|o| {
+                let item = dyn_item(o, all, counts.as_ref(), panes::kind_of(&self.info));
+                Item {
+                    forwarded: self.forwarded.contains(&item.name),
+                    ..item
+                }
+            })
             .collect()
     }
 
@@ -353,6 +363,10 @@ impl GenericView {
         panes::kind_of(&self.info).is_some_and(panes::scalable)
     }
 
+    fn is_service(&self) -> bool {
+        panes::kind_of(&self.info) == Some(panes::Pane::Service)
+    }
+
     fn restartable(&self) -> bool {
         panes::kind_of(&self.info).is_some_and(panes::restartable)
     }
@@ -374,6 +388,8 @@ impl GenericView {
             NODE_HINTS
         } else if self.scalable() || self.restartable() {
             if ns { SCALE_HINTS_NS } else { SCALE_HINTS }
+        } else if self.is_service() {
+            if ns { SERVICE_HINTS_NS } else { SERVICE_HINTS }
         } else if pane.is_some_and(panes::has_pods) {
             if ns {
                 WORKLOAD_HINTS_NS
@@ -532,6 +548,9 @@ impl GenericView {
         let selected = self.selected();
         match key.code {
             KeyCode::Char('d') if ctrl => return selected.map(Action::Delete),
+            KeyCode::Char('f') if ctrl && self.is_service() => {
+                return selected.map(Action::PortForward);
+            }
             KeyCode::Char('n') if ctrl && self.can_pick_namespace() => {
                 return Some(Action::PickNamespace);
             }

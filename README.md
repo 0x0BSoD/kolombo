@@ -25,6 +25,9 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   **resource tree** (managed resources, and under workloads the ReplicaSets, Jobs and Pods they own).
 - **Helm releases** (`:helm`): read from Helm's release Secrets, newest revision of each. `Enter` shows
   the release's resource tree, `y` its user-supplied values.
+- **Port forwarding** (`Ctrl+f` on a pod or Service): listens on `127.0.0.1` only. Forwarded rows are
+  marked `⇄` after the name; `:pf` lists the forwards and `Ctrl+d` stops one. A Service forward goes to
+  one of its ready pods. Forwards end when you quit or switch context.
 - **Jobs and CronJobs** (batch/v1): `Enter` on a CronJob lists its Jobs, on a Job its pods.
 - **Nodes** with gauges for CPU, memory and pod count, roles, version, IP and OS image.
   `Enter` shows the pods running on that node.
@@ -72,7 +75,8 @@ Press `?` in any view for the keys of that view. The main ones:
 | `d` | Describe |
 | `y` | YAML |
 | `e` | Edit in `$EDITOR` |
-| `Ctrl+d` | Delete (asks first) |
+| `Ctrl+d` | Delete (asks first); in `:pf`: stop the forward |
+| `Ctrl+f` | Port forward a pod or Service |
 | `s` `R` | Deployment, StatefulSet, ReplicaSet, ReplicationController: scale; Deployment, StatefulSet, DaemonSet: rolling restart (asks first) |
 | `Ctrl+x` | Switch kubeconfig context without restarting |
 | `l` | Logs of the pod (in a container view: that container) |

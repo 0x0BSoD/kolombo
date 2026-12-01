@@ -11,6 +11,7 @@ mod log_view;
 mod net_panes;
 mod nodes;
 mod panes;
+mod port_forward;
 mod resources;
 mod spinner;
 mod state;
@@ -82,6 +83,7 @@ impl<K> Kind for K where
 /// One row of a list, already boiled down from a Namespace or a Pod.
 struct Item {
     name: String,
+    forwarded: bool, // has a live port forward: marked next to the name
     status: String,
     created: i64,                        // unix seconds
     labels: Vec<(String, String)>,       // user labels only, sorted by key
@@ -115,6 +117,7 @@ fn created_secs(meta: &ObjectMeta) -> i64 {
 fn ns_item(ns: &Namespace) -> Item {
     Item {
         name: ns.name_any(),
+        forwarded: false,
         status: ns
             .status
             .as_ref()
@@ -337,6 +340,7 @@ fn pod_item(pod: &Pod, all: bool) -> Item {
         } else {
             pod.name_any()
         },
+        forwarded: false,
         status: pod_status(pod),
         created: created_secs(&pod.metadata),
         labels: Vec::new(), // the pod list shows image and resources instead
@@ -769,6 +773,40 @@ const HELM_HINTS: Hints = &[
     ("Esc", "dashboard"),
     ("q", "quit"),
 ];
+const PF_HINTS: Hints = &[
+    ("j/k", "move"),
+    ("^d", "stop forward"),
+    (":", "resource"),
+    ("Esc", "back"),
+    ("q", "quit"),
+];
+const SERVICE_HINTS: Hints = &[
+    ("Enter", "pods"),
+    ("^f", "port forward"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("^d", "delete"),
+    ("< >", "sort column"),
+    ("A", "asc/desc"),
+    ("Esc", "back"),
+];
+const SERVICE_HINTS_NS: Hints = &[
+    ("Enter", "pods"),
+    ("^f", "port forward"),
+    ("^n", "namespace"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("^d", "delete"),
+    ("< >", "sort column"),
+    ("A", "asc/desc"),
+    ("Esc", "back"),
+];
 const DASHBOARD_HINTS: Hints = &[
     ("j/k", "select event"),
     ("i", "images"),
@@ -793,6 +831,7 @@ const LIST_HINTS: Hints = &[
 const POD_HINTS: Hints = &[
     ("/", "search"),
     ("Enter", "logs"),
+    ("^f", "port forward"),
     ("^n", "namespace"),
     (":", "resource"),
     ("d", "describe"),
@@ -812,6 +851,7 @@ const DETAILS_HINTS: Hints = &[
     ("Esc", "back"),
 ];
 const POD_DETAILS_HINTS: Hints = &[
+    ("^f", "port forward"),
     ("j/k", "select"),
     ("Enter", "container"),
     ("l", "logs"),
@@ -1786,6 +1826,7 @@ enum Modal {
         rows: Vec<(String, usize)>,
         sel: usize,
     }, // `i`: image, pods running it
+    PortForward(port_forward::Dialog), // Ctrl+f
 }
 
 /// A list of any resource type; the spinner stops when its first full list has arrived.
@@ -1841,6 +1882,7 @@ fn render_modal(
     res_matches: &[resources::ResourceInfo],
 ) {
     match modal {
+        Modal::PortForward(dialog) => dialog.render(frame),
         Modal::Delete { name, kind, yes } => {
             let area = frame
                 .area()
@@ -2501,6 +2543,17 @@ fn render_list(
     let status_cell =
         |n: &Item| Cell::from(n.status.clone()).style(Style::new().fg(status_color(&n.status)));
 
+    let name_cell = |n: &Item| match n.forwarded {
+        true => Cell::from(Line::from(vec![
+            Span::raw(n.name.clone()),
+            Span::styled(
+                " ⇄",
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        false => Cell::from(n.name.clone()),
+    };
+
     // (title, which sort column it is, width)
     let workload = if let ListKind::Pane(w) = kind {
         Some(w)
@@ -2569,7 +2622,7 @@ fn render_list(
     let rows = visible.iter().map(|n| {
         let age = Cell::from(format_age(now - n.created));
         if let (Some(extra), true) = (&n.extra, workload.is_some()) {
-            let mut cells = vec![Cell::from(n.name.clone()), status_cell(n)];
+            let mut cells = vec![name_cell(n), status_cell(n)];
             cells.extend(
                 extra
                     .iter()
@@ -2583,7 +2636,7 @@ fn render_list(
                 let u = m.usage.get(&n.name);
                 mk(
                     vec![
-                        Cell::from(n.name.clone()),
+                        name_cell(n),
                         status_cell(n),
                         Cell::from(nc.roles.clone()),
                         Cell::from(gauge(u.map(|u| u.cpu), nc.cpu_alloc, cpu_text)),
@@ -2601,7 +2654,7 @@ fn render_list(
                 let u = m.usage.get(&n.name);
                 mk(
                     vec![
-                        Cell::from(n.name.clone()),
+                        name_cell(n),
                         Cell::from(p.ready.clone()),
                         status_cell(n),
                         Cell::from(p.restarts.clone()),
@@ -2618,12 +2671,7 @@ fn render_list(
                 )
             }
             _ => mk(
-                vec![
-                    Cell::from(n.name.clone()),
-                    status_cell(n),
-                    age,
-                    labels_cell(n),
-                ],
+                vec![name_cell(n), status_cell(n), age, labels_cell(n)],
                 hide_status,
             ),
         }
@@ -2706,6 +2754,8 @@ fn run_app(
     let mut generic: Option<generic_view::GenericView> = None; // list of any other resource type
     let mut dashboard: Option<dashboard::Dashboard> = None; // the start screen
     let mut helm: Option<helm::HelmView> = None; // Helm release list
+    let mut forwards: Vec<port_forward::Forward> = Vec::new(); // live port forwards
+    let mut pf_pane: Option<TableState> = None; // `:pf`, over whatever is below
     let mut tree: Option<tree_view::TreeView> = None; // resource tree over whatever list is below
     let mut parked: Vec<generic_view::GenericView> = Vec::new(); // the lists we came down from, nearest last
     let pods_info = resources::builtin()
@@ -2739,7 +2789,8 @@ fn run_app(
             }
             resources::Target::Namespaces
             | resources::Target::Dashboard
-            | resources::Target::Helm => {}
+            | resources::Target::Helm
+            | resources::Target::PortForwards => {}
             resources::Target::Generic => {
                 generic = Some(open_generic(
                     client,
@@ -2801,12 +2852,21 @@ fn run_app(
 
         // Snapshot of the active level's informer cache; changes as watch events arrive.
         let items: Vec<Item> = match &pods {
-            Some(p) => p
-                .store
-                .state()
-                .iter()
-                .map(|o| pod_item(o, p.scope.is_none()))
-                .collect(),
+            Some(p) => {
+                let marks =
+                    port_forward::marked(&forwards, port_forward::Kind::Pod, p.scope.as_deref());
+                p.store
+                    .state()
+                    .iter()
+                    .map(|o| {
+                        let item = pod_item(o, p.scope.is_none());
+                        Item {
+                            forwarded: marks.contains(&item.name),
+                            ..item
+                        }
+                    })
+                    .collect()
+            }
             None => store.state().iter().map(|o| ns_item(o)).collect(),
         };
         // Copy of the latest usage numbers (cloned so the lock isn't held while drawing).
@@ -2842,6 +2902,14 @@ fn run_app(
             ),
             _ => vec![],
         };
+        if let Some(g) = &mut generic {
+            g.forwarded = match panes::kind_of(&g.info) {
+                Some(panes::Pane::Service) => {
+                    port_forward::marked(&forwards, port_forward::Kind::Service, g.scope.as_deref())
+                }
+                _ => Default::default(),
+            };
+        }
         let list = lists.last_mut().unwrap();
         let visible = visible_items(&items, list, &matcher);
         let selected = list
@@ -2889,7 +2957,10 @@ fn run_app(
             }
             crumbs.push("Pods".into());
         }
-        let hints: Hints = if let Some(t) = &tree {
+        let hints: Hints = if pf_pane.is_some() {
+            crumbs = vec!["Port forwards".into()];
+            PF_HINTS
+        } else if let Some(t) = &tree {
             if helm.is_some() {
                 crumbs = vec!["Helm releases".into()];
             } else if let Some(g) = &generic {
@@ -2948,7 +3019,9 @@ fn run_app(
                 return;
             }
             render_header(frame, head, info, &crumbs);
-            if let Some(v) = &mut yaml {
+            if let Some(table) = &mut pf_pane {
+                port_forward::render(frame, body, &forwards, table, &status);
+            } else if let Some(v) = &mut yaml {
                 v.render(frame, body, &status);
             } else if let Some(l) = &mut logs {
                 l.render(frame, body, &status);
@@ -3222,6 +3295,29 @@ fn run_app(
                     }
                 }
                 Modal::Help(_) => None, // any key closes it
+                Modal::PortForward(mut dialog) => match dialog.handle_key(key.code) {
+                    port_forward::Choice::Stay => Some(Modal::PortForward(dialog)),
+                    port_forward::Choice::Cancel => None,
+                    port_forward::Choice::Start { local, remote } => {
+                        match port_forward::Forward::start(
+                            rt,
+                            client,
+                            dialog.target.clone(),
+                            local,
+                            remote,
+                        ) {
+                            Ok(f) => {
+                                message = format!("forwarding {} (:pf to manage)", f.describe());
+                                forwards.push(f);
+                                None
+                            }
+                            Err(e) => {
+                                dialog.error = format!("cannot listen on {local}: {e}");
+                                Some(Modal::PortForward(dialog))
+                            }
+                        }
+                    }
+                },
                 Modal::Images { title, rows, sel } => match key.code {
                     KeyCode::Esc | KeyCode::Char('q' | 'i') => None,
                     KeyCode::Char('j') | KeyCode::Down => Some(Modal::Images {
@@ -3386,7 +3482,12 @@ fn run_app(
                         KeyCode::Enter => {
                             match res_matches.get(sel) {
                                 None => message = format!("no resource type matches \"{query}\""),
+                                // an overlay: what is underneath stays as it was
+                                Some(r) if r.target() == resources::Target::PortForwards => {
+                                    pf_pane = Some(TableState::default());
+                                }
                                 Some(r) => {
+                                    pf_pane = None;
                                     // namespace to keep: the open list's, else the highlighted namespace
                                     let scope = generic
                                         .as_ref()
@@ -3420,6 +3521,7 @@ fn run_app(
                                                 lists.push(ListView::sorted(state.sort.resource));
                                             }
                                         }
+                                        resources::Target::PortForwards => {} // handled above
                                         resources::Target::Namespaces
                                         | resources::Target::Dashboard
                                         | resources::Target::Helm => {
@@ -3534,6 +3636,28 @@ fn run_app(
             modal = Some(Modal::Help(hints));
             continue;
         }
+        if let Some(table) = &mut pf_pane {
+            match key.code {
+                KeyCode::Char('d') if ctrl => {
+                    if let Some(i) = table.selected().filter(|i| *i < forwards.len()) {
+                        let gone = forwards.remove(i); // dropping it stops it
+                        message = format!("stopped {}", gone.describe());
+                    }
+                }
+                KeyCode::Char('j') | KeyCode::Down => table.select_next(),
+                KeyCode::Char('k') | KeyCode::Up => table.select_previous(),
+                KeyCode::Char(':') => {
+                    modal = Some(Modal::Command {
+                        query: String::new(),
+                        sel: 0,
+                    })
+                }
+                KeyCode::Esc => pf_pane = None,
+                KeyCode::Char('q') => return Ok(Exit::Quit),
+                _ => {}
+            }
+            continue;
+        }
         if let Some(v) = &mut yaml {
             match v.handle_key(key) {
                 Some(Outcome::Close) => yaml = None,
@@ -3642,6 +3766,22 @@ fn run_app(
                     }
                 }
                 Some(generic_view::Action::Quit) => return Ok(Exit::Quit),
+                Some(generic_view::Action::PortForward(key)) => {
+                    if let Some(o) = generic.as_ref().and_then(|g| find_in(g.store(), &key)) {
+                        let target = port_forward::Target {
+                            kind: port_forward::Kind::Service,
+                            ns: o.namespace().unwrap_or_default(),
+                            name: o.name_any(),
+                        };
+                        let port = o.data["spec"]["ports"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|p| p["protocol"].as_str() != Some("UDP"))
+                            .and_then(|p| u16::try_from(p["port"].as_u64()?).ok());
+                        modal = Some(Modal::PortForward(port_forward::Dialog::new(target, port)));
+                    }
+                }
                 Some(generic_view::Action::Tree(src)) => {
                     tree = Some(tree_view::TreeView::open(rt, client, src))
                 }
@@ -3757,6 +3897,7 @@ fn run_app(
         let mut yaml_target: Option<String> = None;
         let mut enter_pods: Option<String> = None;
         let mut go_back = false;
+        let mut forward_target: Option<String> = None;
         if cview.is_some() {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => cview = None,
@@ -3804,6 +3945,7 @@ fn run_app(
                 KeyCode::Esc | KeyCode::Char('q' | 'd') => viewing = None,
                 KeyCode::Char('e') => edit_target = viewing.clone(),
                 KeyCode::Char('l') if in_pods => logs_target = viewing.clone().map(|p| (p, None)),
+                KeyCode::Char('f') if ctrl && in_pods => forward_target = viewing.clone(),
                 KeyCode::Char('y') => yaml_target = viewing.clone(),
                 _ => {}
             }
@@ -3842,6 +3984,7 @@ fn run_app(
                         current,
                     });
                 }
+                KeyCode::Char('f') if ctrl && in_pods => forward_target = selected.clone(),
                 KeyCode::Char('/') => typing = true,
                 KeyCode::Char(':') => {
                     modal = Some(Modal::Command {
@@ -3890,6 +4033,16 @@ fn run_app(
             }
         }
 
+        let forward_pod = forward_target.and_then(|n| find_in(&pods.as_ref()?.store, &n));
+        if let Some(o) = forward_pod {
+            let target = port_forward::Target {
+                kind: port_forward::Kind::Pod,
+                ns: o.namespace().unwrap_or_default(),
+                name: o.name_any(),
+            };
+            let dialog = port_forward::Dialog::new(target, port_forward::pod_port(&o));
+            modal = Some(Modal::PortForward(dialog));
+        }
         if let Some((name, only)) = logs_target {
             logs = open_logs(&pods, rt, name, only);
         }
@@ -4078,6 +4231,7 @@ mod tests {
     fn node_list_shows_gauges_roles_and_addresses() {
         use ratatui::{Terminal, backend::TestBackend};
         let item = Item {
+            forwarded: false,
             name: "n1".into(),
             status: "Ready".into(),
             created: 0,
@@ -4165,6 +4319,7 @@ mod tests {
     fn workload_list_uses_the_kind_specific_columns() {
         use ratatui::{Terminal, backend::TestBackend};
         let item = Item {
+            forwarded: false,
             name: "web".into(),
             status: "Available".into(),
             created: 0,
@@ -4218,6 +4373,7 @@ mod tests {
     fn status_column_is_hidden_when_no_row_has_one() {
         use ratatui::{Terminal, backend::TestBackend};
         let item = |status: &str| Item {
+            forwarded: false,
             name: "cm".into(),
             status: status.into(),
             created: 0,
@@ -4294,6 +4450,7 @@ mod tests {
     #[test]
     fn search_covers_columns_but_ranks_name_hits_first() {
         let item = |name: &str, status: &str, extra: &str| Item {
+            forwarded: false,
             name: name.into(),
             status: status.into(),
             created: 0,

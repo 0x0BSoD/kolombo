@@ -24,6 +24,7 @@ pub enum Target {
     Pods,
     Dashboard,
     Helm,
+    PortForwards,
     Generic, // any other type, through the untyped list
 }
 
@@ -34,6 +35,7 @@ impl ResourceInfo {
             ("", "namespaces") => Target::Namespaces,
             ("", "dashboard") => Target::Dashboard,
             ("", "helmreleases") => Target::Helm,
+            ("", "portforwards") => Target::PortForwards,
             _ => Target::Generic,
         }
     }
@@ -68,6 +70,7 @@ pub fn builtin() -> Vec<ResourceInfo> {
         info("pods", "pod", "po", "Pod"),
         dashboard(),
         helm(),
+        port_forwards(),
     ]
 }
 
@@ -78,6 +81,18 @@ fn helm() -> ResourceInfo {
         singular: "helmrelease".into(),
         short_names: vec!["helm".into(), "hr".into(), "releases".into()],
         kind: "HelmRelease".into(),
+        version: "v1".into(),
+        ..Default::default()
+    }
+}
+
+/// Not an API resource: the forwards this run is serving.
+fn port_forwards() -> ResourceInfo {
+    ResourceInfo {
+        name: "portforwards".into(),
+        singular: "portforward".into(),
+        short_names: vec!["pf".into()],
+        kind: "PortForward".into(),
         version: "v1".into(),
         ..Default::default()
     }
@@ -150,6 +165,7 @@ pub async fn discover(client: &Client) -> Vec<ResourceInfo> {
     if !out.is_empty() {
         out.push(dashboard());
         out.push(helm());
+        out.push(port_forwards());
     }
     out
 }
