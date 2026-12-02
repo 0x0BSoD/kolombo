@@ -609,6 +609,52 @@ fn field(k: &str, v: Span<'static>) -> Line<'static> {
     ])
 }
 
+/// Errors often carry a raw JSON body (`... {"kind":"Status","message":"...","reason":"..."}`).
+/// Replace it with `message (reason, code N)`; anything that is not such an object stays as is.
+pub(crate) fn tidy_error(text: &str) -> String {
+    use k8s_openapi::serde_json::{Value, from_str};
+    let Some(at) = text.find('{') else {
+        return text.to_string();
+    };
+    let Ok(Value::Object(o)) = from_str::<Value>(&text[at..]) else {
+        return text.to_string();
+    };
+    let Some(msg) = ["message", "error", "msg", "detail"]
+        .iter()
+        .find_map(|k| o.get(*k).and_then(Value::as_str))
+    else {
+        return text.to_string();
+    };
+    let mut extra = Vec::new();
+    if let Some(r) = o.get("reason").and_then(Value::as_str) {
+        extra.push(r.to_string());
+    }
+    if let Some(c) = o.get("code").and_then(Value::as_u64) {
+        extra.push(format!("code {c}"));
+    }
+    let extra = if extra.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", extra.join(", "))
+    };
+    format!("{}{msg}{extra}", &text[..at])
+}
+
+/// Bottom-line text of a list: red when it reports a failure, plain otherwise.
+fn status_line(status: &str) -> Line<'static> {
+    let status = tidy_error(status);
+    let low = status.to_lowercase();
+    let bad = ["error", "failed", "cannot", "denied", "forbidden"]
+        .iter()
+        .any(|w| low.contains(w));
+    let style = if bad {
+        Style::new().fg(Color::Red)
+    } else {
+        Style::new()
+    };
+    Line::styled(format!(" {status} "), style)
+}
+
 fn status_span(status: &str) -> Span<'static> {
     Span::styled(format!("● {status}"), Style::new().fg(status_color(status)))
 }
@@ -1611,6 +1657,26 @@ async fn main() -> anyhow::Result<()> {
                                 session = next; // dropping the old session stops its background tasks
                                 state.namespace = None; // that namespace may not exist over there
                                 notice = format!("switched to context {context}");
+                                // The open CRD may not exist over there: fall back to the dashboard.
+                                if state.open == state::Level::Resource
+                                    && matches!(state.resource.target(), resources::Target::Generic)
+                                {
+                                    let types = rt.block_on(resources::discover(&session.client));
+                                    let r = &state.resource;
+                                    // empty = discovery failed; keep the view and let it report its own error
+                                    if !types.is_empty()
+                                        && !types.iter().any(|t| {
+                                            (&t.group, &t.version, &t.name)
+                                                == (&r.group, &r.version, &r.name)
+                                        })
+                                    {
+                                        notice = format!(
+                                            "switched to context {context}: {} not found there",
+                                            r.name
+                                        );
+                                        state.open = state::Level::Dashboard;
+                                    }
+                                }
                             }
                             Err(e) => notice = format!("cannot switch to {context}: {e:#}"),
                         }
@@ -2699,7 +2765,7 @@ fn render_list(
     };
     let mut block = Block::bordered()
         .title(format!(" {}/{} ", visible.len(), total))
-        .title_bottom(format!(" {status} "));
+        .title_bottom(status_line(status));
     if let Some(tag) = metrics_tag {
         block = block.title(Line::from(tag).right_aligned());
     }
@@ -4093,6 +4159,19 @@ fn run_app(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tidy_error_unwraps_json_bodies_only() {
+        assert_eq!(
+            super::tidy_error(
+                r#"ApiError: {"kind":"Status","message":"pods is forbidden","reason":"Forbidden","code":403}"#
+            ),
+            "ApiError: pods is forbidden (Forbidden, code 403)"
+        );
+        assert_eq!(super::tidy_error("plain failure"), "plain failure");
+        assert_eq!(super::tidy_error(r#"x {"a":1}"#), r#"x {"a":1}"#);
+        assert_eq!(super::tidy_error("broken {json"), "broken {json");
+    }
+
     use super::*;
     use k8s_openapi::api::core::v1::{
         ContainerState, ContainerStateWaiting, ContainerStatus, PodStatus,

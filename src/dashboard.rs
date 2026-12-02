@@ -246,7 +246,7 @@ where
     {
         Ok(l) => l.items,
         Err(e) => {
-            errors.push(format!("{what}: {e}"));
+            errors.push(crate::tidy_error(&format!("{what}: {e}")));
             vec![]
         }
     }
