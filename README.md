@@ -63,6 +63,10 @@ cargo run --release
 
 Run the tests with `cargo test`.
 
+Options: `-n NAMESPACE` starts in a namespace, a resource name or alias starts on that list, and
+`--readonly` refuses every action that changes the cluster (delete, create, scale, restart, edit,
+cordon, drain). The header shows a `READ-ONLY` badge. Port forwards still work.
+
 ## Keys
 
 Press `?` in any view for the keys of that view. The main ones:
