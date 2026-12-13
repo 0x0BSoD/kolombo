@@ -1344,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "kolombo"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "arboard",
