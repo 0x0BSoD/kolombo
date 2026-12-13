@@ -114,7 +114,7 @@ fn status_color(s: &str) -> Color {
     match s {
         "deployed" => Color::Green,
         "failed" => Color::Red,
-        "superseded" | "uninstalled" => Color::DarkGray,
+        "superseded" | "uninstalled" => crate::theme::DIM,
         _ => Color::Yellow, // pending-install, pending-upgrade, uninstalling...
     }
 }
@@ -220,7 +220,7 @@ impl HelmView {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, status: &str) {
-        let dim = Style::new().fg(Color::DarkGray);
+        let dim = Style::new().fg(crate::theme::DIM);
         let (releases, error, ready) = {
             let s = self.snap.lock().unwrap();
             (s.releases.clone(), s.error.clone(), s.ready)

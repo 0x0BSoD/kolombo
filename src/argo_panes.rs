@@ -38,7 +38,7 @@ fn join<I: IntoIterator<Item = String>>(items: I, sep: &str) -> String {
 }
 
 fn dim() -> Style {
-    Style::new().fg(Color::DarkGray)
+    Style::new().fg(crate::theme::DIM)
 }
 
 /// The first source: `spec.source`, or the first of `spec.sources` (multi-source apps).
@@ -199,7 +199,7 @@ pub fn cells(w: Pane, o: &DynamicObject) -> Vec<(String, Color)> {
             ]
         }
         Pane::AppProject => {
-            let sources = arr(&spec["sourceRepos"]).map(|r| s(r)).collect::<Vec<_>>();
+            let sources = arr(&spec["sourceRepos"]).map(s).collect::<Vec<_>>();
             vec![
                 plain(text(&spec["description"])),
                 plain(if sources.contains(&"*") {

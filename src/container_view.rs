@@ -62,7 +62,7 @@ fn probe_line(label: &str, probe: &Option<Probe>) -> Line<'static> {
     let Some(p) = probe else {
         return field(
             label,
-            Span::styled("<none>", Style::new().fg(Color::DarkGray)),
+            Span::styled("<none>", Style::new().fg(crate::theme::DIM)),
         );
     };
     let action = if let Some(h) = &p.http_get {
@@ -95,7 +95,7 @@ fn probe_line(label: &str, probe: &Option<Probe>) -> Line<'static> {
     );
     let mut line = field(label, Span::raw(action));
     line.spans
-        .push(Span::styled(timing, Style::new().fg(Color::DarkGray)));
+        .push(Span::styled(timing, Style::new().fg(crate::theme::DIM)));
     line
 }
 
@@ -194,7 +194,7 @@ pub fn build(pod: &Pod, name: &str, init: bool) -> Option<ContainerDetails> {
         .into_iter()
         .find(|r| r.raw_name == name && r.init == init);
     let status = status_of(pod, name, init);
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
 
     let mut overview = Vec::new();
     if let Some(r) = &row {
@@ -369,7 +369,7 @@ fn table<'a>(
     widths: Vec<Constraint>,
     rows: Vec<Row<'a>>,
 ) -> Table<'a> {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let rows = if rows.is_empty() {
         vec![Row::new([Cell::from("<none>").style(dim)])]
     } else {
@@ -439,7 +439,7 @@ fn chart(
         );
     }
 
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let mut title = vec![
         Span::raw(format!(" {name} ")),
         Span::styled(
@@ -490,7 +490,7 @@ pub fn render(
     env_sel: &mut TableState,
     message: &str,
 ) {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let outer = Block::bordered()
         .title(" Container ")
         .title_bottom(format!(" {message} "));

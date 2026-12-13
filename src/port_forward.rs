@@ -361,7 +361,7 @@ impl Dialog {
             Line::styled(format!(" {}", self.error), Style::new().fg(Color::Red)),
             Line::styled(
                 " Tab switch · Enter start · Esc cancel",
-                Style::new().fg(Color::DarkGray),
+                Style::new().fg(crate::theme::DIM),
             ),
         ];
         let title = format!(" Port forward {}/{} ", self.target.ns, self.target.name);

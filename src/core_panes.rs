@@ -13,7 +13,7 @@ use ratatui::{
 };
 use std::collections::BTreeSet;
 
-const DIM: Style = Style::new().fg(Color::DarkGray);
+const DIM: Style = Style::new().fg(crate::theme::DIM);
 const MAX_LINES: usize = 20; // shortcut: long lists are cut here, `y` (YAML) shows everything
 
 fn strings(v: &Value) -> Vec<String> {

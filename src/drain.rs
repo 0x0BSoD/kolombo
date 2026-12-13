@@ -238,7 +238,7 @@ mod tests {
         );
         assert!(
             plan(
-                &[ds.clone()],
+                std::slice::from_ref(&ds),
                 DrainOpts {
                     ignore_daemonsets: false,
                     ..opts

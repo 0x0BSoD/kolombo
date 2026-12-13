@@ -9,7 +9,7 @@ use kube::{
     core::{ApiResource, DynamicObject, GroupVersionKind},
 };
 use ratatui::{
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
 };
 use std::collections::HashMap;
@@ -226,7 +226,7 @@ pub fn extra(o: &DynamicObject, usage: Option<&Usage>, pods: usize) -> NodeExtra
 
 /// Rows of the Info box.
 pub fn info_rows(o: &DynamicObject) -> Vec<Line<'static>> {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let c = cols(o, 0);
     let taints: Vec<String> = o.data["spec"]["taints"]
         .as_array()

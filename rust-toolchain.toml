@@ -1,0 +1,4 @@
+[toolchain]
+# One version for local, CI and release builds: a new stable can add lints and turn CI red.
+channel = "1.99"
+components = ["clippy", "rustfmt", "llvm-tools"]

@@ -1,6 +1,7 @@
 //! The start screen: cluster facts, CPU / memory / pod totals, workload health and the latest events.
 //! Unlike the lists it keeps no watchers: one task re-lists everything every `POLL_SECS`.
 
+use crate::sanitize::clean;
 use crate::{
     HeaderInfo, Usage, cpu_text, created_secs, format_age, mem_text, nodes, parse_cpu, parse_mem,
     status_color, sum_resource,
@@ -195,10 +196,10 @@ fn summarize(raw: &Raw, errors: Vec<String>) -> Snapshot {
             ),
             ns: e.metadata.namespace.clone().unwrap_or_default(),
             kind: e.type_.clone().unwrap_or_default(),
-            reason: e.reason.clone().unwrap_or_default(),
-            obj_kind: e.involved_object.kind.clone().unwrap_or_default(),
-            obj_name: e.involved_object.name.clone().unwrap_or_default(),
-            message: e.message.clone().unwrap_or_default().replace('\n', " "),
+            reason: clean(e.reason.as_deref().unwrap_or_default()),
+            obj_kind: clean(e.involved_object.kind.as_deref().unwrap_or_default()),
+            obj_name: clean(e.involved_object.name.as_deref().unwrap_or_default()),
+            message: clean(&e.message.clone().unwrap_or_default().replace('\n', " ")),
             count: e.count.unwrap_or(1),
         })
         .collect();
@@ -388,7 +389,7 @@ fn draw(
 
 fn panel(title: &str) -> Block<'static> {
     let b = Block::bordered()
-        .border_style(Style::new().fg(Color::DarkGray))
+        .border_style(Style::new().fg(crate::theme::DIM))
         .padding(Padding::horizontal(1));
     if title.is_empty() {
         b
@@ -402,7 +403,7 @@ fn panel(title: &str) -> Block<'static> {
 
 fn render_cluster(frame: &mut Frame, area: Rect, s: &Snapshot, info: &HeaderInfo) {
     let bold = Style::new().add_modifier(Modifier::BOLD);
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let (ready, total) = s.nodes;
     let all_ready = s.workloads.iter().all(|(_, r, t)| r >= t);
     let health = if ready < total {
@@ -481,7 +482,7 @@ pub(crate) fn meter(
             "▓".repeat(r - u),
             Style::new().fg(color).add_modifier(Modifier::DIM),
         ),
-        Span::styled("░".repeat(w - r), Style::new().fg(Color::DarkGray)),
+        Span::styled("░".repeat(w - r), Style::new().fg(crate::theme::DIM)),
     ]);
     frame.render_widget(Paragraph::new(line), bar);
 }
@@ -514,7 +515,7 @@ fn render_meters(frame: &mut Frame, area: Rect, s: &Snapshot) {
             color,
         );
     };
-    resource(frame, cpu, "CPU", s.cpu, |v| cpu_text(v), BLUE);
+    resource(frame, cpu, "CPU", s.cpu, cpu_text, BLUE);
     resource(frame, mem, "Memory", s.mem, mem_text, PURPLE);
     meter(
         frame,
@@ -536,7 +537,7 @@ fn render_workloads(frame: &mut Frame, area: Rect, s: &Snapshot) {
         .split(inner);
     for ((name, ready, total), at) in s.workloads.iter().zip(cards.iter()) {
         let verdict = if *total == 0 {
-            Span::styled("none", Style::new().fg(Color::DarkGray))
+            Span::styled("none", Style::new().fg(crate::theme::DIM))
         } else if ready >= total {
             Span::styled(
                 "✓",
@@ -570,7 +571,7 @@ fn render_readiness(frame: &mut Frame, area: Rect, s: &Snapshot) {
     if n < 2 {
         frame.render_widget(
             Paragraph::new("collecting samples…")
-                .style(Style::new().fg(Color::DarkGray))
+                .style(Style::new().fg(crate::theme::DIM))
                 .block(b),
             area,
         );
@@ -587,7 +588,7 @@ fn render_readiness(frame: &mut Frame, area: Rect, s: &Snapshot) {
         *s.pod_history.iter().max().unwrap() as f64,
     );
     let (lo, hi) = (lo - 1.0, hi + 1.0); // headroom so a flat line is not glued to the frame
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let set = Dataset::default()
         .marker(Marker::Braille)
         .graph_type(GraphType::Line)
@@ -605,7 +606,7 @@ fn render_readiness(frame: &mut Frame, area: Rect, s: &Snapshot) {
 }
 
 fn render_events(frame: &mut Frame, area: Rect, s: &Snapshot, status: &str, view: &mut View) {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let now = jiff::Timestamp::now().as_second();
     let rows: Vec<Row> = s
         .events
@@ -666,12 +667,12 @@ fn render_detail(frame: &mut Frame, area: Rect, s: &Snapshot, view: &View) {
         .and_then(|id| s.events.iter().find(|e| &e.id == id))
     else {
         frame.render_widget(
-            Paragraph::new("no events").style(Style::new().fg(Color::DarkGray)),
+            Paragraph::new("no events").style(Style::new().fg(crate::theme::DIM)),
             inner,
         );
         return;
     };
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let clock = jiff::Timestamp::from_second(e.at)
         .map(|t| {
@@ -906,5 +907,58 @@ mod tests {
             assert!(text.contains(want), "missing {want}");
         }
         assert_eq!(view.sel_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn events_are_newest_first_and_capped() {
+        let events = (0..EVENTS as i64 + 25)
+            .map(|i| {
+                parse::<Event>(&format!(
+                    r#"{{"metadata":{{"name":"e{i}","namespace":"d"}},"involvedObject":{{}},"lastTimestamp":"2026-01-01T00:{:02}:{:02}Z"}}"#,
+                    i / 60,
+                    i % 60
+                ))
+            })
+            .collect();
+        let snap = summarize(
+            &Raw {
+                events,
+                ..Default::default()
+            },
+            vec![],
+        );
+        assert_eq!(snap.events.len(), EVENTS);
+        assert!(
+            snap.events.windows(2).all(|w| w[0].at >= w[1].at),
+            "newest first"
+        );
+        assert_eq!(
+            snap.events[0].id,
+            format!("d/e{}", EVENTS + 24),
+            "the newest survives the cap"
+        );
+    }
+
+    #[test]
+    fn event_text_loses_terminal_escapes() {
+        let e: Event = parse(
+            r#"{"metadata":{"name":"e","namespace":"d"},"involvedObject":{"name":"p\u001b]0;x\u0007"},"reason":"R\u001b[31m","message":"a\u001b]0;pwn\u0007b\nc"}"#,
+        );
+        let snap = summarize(
+            &Raw {
+                events: vec![e],
+                ..Default::default()
+            },
+            vec![],
+        );
+        let ev = &snap.events[0];
+        assert_eq!(
+            (
+                ev.message.as_str(),
+                ev.reason.as_str(),
+                ev.obj_name.as_str()
+            ),
+            ("ab c", "R", "p")
+        );
     }
 }

@@ -56,7 +56,7 @@ fn cron_image_text(o: &DynamicObject) -> String {
     let all = cron_images(o);
     match all.split_first() {
         None => String::new(),
-        Some(((_, first), rest)) if rest.is_empty() => crate::short_image(first),
+        Some(((_, first), [])) => crate::short_image(first),
         Some(((_, first), rest)) => format!("{} +{}", crate::short_image(first), rest.len()),
     }
 }
@@ -151,7 +151,7 @@ pub fn cells(w: Pane, o: &DynamicObject) -> Vec<(String, Color)> {
 
 pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
     let (spec, st) = (&o.data["spec"], &o.data["status"]);
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let mut rows = Vec::new();
     let status = status(w, o);
     if !status.is_empty() {

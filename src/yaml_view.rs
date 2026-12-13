@@ -63,21 +63,19 @@ fn block_end(lines: &[String], i: usize) -> usize {
 
 fn to_lines(value: &Value, show_all: bool) -> Vec<String> {
     let mut v = value.clone();
-    if !show_all {
-        if let Some(meta) = v.get_mut("metadata").and_then(Value::as_mapping_mut) {
-            for k in SERVICE_METADATA {
-                meta.remove(k);
-            }
-            let empty = meta
-                .get_mut("annotations")
-                .and_then(Value::as_mapping_mut)
-                .is_some_and(|a| {
-                    a.remove(LAST_APPLIED);
-                    a.is_empty()
-                });
-            if empty {
-                meta.remove("annotations");
-            }
+    if !show_all && let Some(meta) = v.get_mut("metadata").and_then(Value::as_mapping_mut) {
+        for k in SERVICE_METADATA {
+            meta.remove(k);
+        }
+        let empty = meta
+            .get_mut("annotations")
+            .and_then(Value::as_mapping_mut)
+            .is_some_and(|a| {
+                a.remove(LAST_APPLIED);
+                a.is_empty()
+            });
+        if empty {
+            meta.remove("annotations");
         }
     }
     serde_yaml_ng::to_string(&v)
@@ -101,7 +99,7 @@ fn split_key(s: &str) -> Option<(&str, &str)> {
 fn value_style(v: &str) -> Style {
     let color = match v {
         "true" | "false" => Color::Magenta,
-        "null" | "~" => Color::DarkGray,
+        "null" | "~" => crate::theme::DIM,
         _ if v.starts_with(|c: char| c.is_ascii_digit() || c == '-')
             && v.parse::<f64>().is_ok() =>
         {
@@ -113,7 +111,7 @@ fn value_style(v: &str) -> Style {
 }
 
 fn highlight(line: &str) -> Vec<Span<'static>> {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let trimmed = line.trim_start();
     let mut spans = vec![Span::raw(line[..line.len() - trimmed.len()].to_string())];
     let mut rest = trimmed;
@@ -195,7 +193,7 @@ impl YamlView {
             self.scroll = self.cursor + 1 - self.height;
         }
         let (lo, end) = self.range(&vis);
-        let dim = Style::new().fg(Color::DarkGray);
+        let dim = Style::new().fg(crate::theme::DIM);
 
         let rows: Vec<Line> = vis
             .iter()

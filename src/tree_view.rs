@@ -128,7 +128,7 @@ fn node(kind: &str, name: &str, ns: &str, status: &str, note: String) -> Node {
         ns: ns.into(),
         status: status.into(),
         note,
-        note_color: Color::DarkGray,
+        note_color: crate::theme::DIM,
         children: vec![],
     }
 }
@@ -338,7 +338,7 @@ fn sync_color(sync: &str) -> Color {
     match sync {
         "Synced" => Color::Green,
         "OutOfSync" => Color::Yellow,
-        _ => Color::DarkGray,
+        _ => crate::theme::DIM,
     }
 }
 
@@ -643,10 +643,10 @@ impl TreeView {
             KeyCode::Char('g') => self.cursor = 0,
             KeyCode::Char('G') => self.cursor = lines.len().saturating_sub(1),
             KeyCode::Char(' ') | KeyCode::Enter => {
-                if let Some(l) = lines.get(self.cursor).filter(|l| l.has_kids) {
-                    if !self.folded.remove(&l.id) {
-                        self.folded.insert(l.id.clone());
-                    }
+                if let Some(l) = lines.get(self.cursor).filter(|l| l.has_kids)
+                    && !self.folded.remove(&l.id)
+                {
+                    self.folded.insert(l.id.clone());
                 }
             }
             _ => {}
@@ -685,7 +685,7 @@ fn draw(
     state: &mut ListState,
     status: &str,
 ) {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let lines = flatten(tree, folded);
     *cursor = (*cursor).min(lines.len().saturating_sub(1));
     let [head, body] = Layout::vertical([

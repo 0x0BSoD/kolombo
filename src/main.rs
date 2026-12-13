@@ -13,8 +13,10 @@ mod nodes;
 mod panes;
 mod port_forward;
 mod resources;
+mod sanitize;
 mod spinner;
 mod state;
+mod theme;
 mod tree_view;
 mod yaml_view;
 
@@ -252,7 +254,7 @@ const BAR_CELLS: usize = 6;
 /// else the request; with neither (or no metrics) only the dim track shows.
 fn usage_bar(used: Option<u64>, req: Option<u64>, lim: Option<u64>) -> Line<'static> {
     const LEVELS: [char; 9] = ['⣀', '⡀', '⣀', '⣄', '⣤', '⣦', '⣶', '⣷', '⣿'];
-    let track = Style::new().fg(Color::DarkGray);
+    let track = Style::new().fg(crate::theme::DIM);
     let ratio = match (used, lim.or(req)) {
         (Some(u), Some(d)) if d > 0 => (u as f64 / d as f64).min(1.0),
         _ => return Line::from(Span::styled("⣀".repeat(BAR_CELLS), track)),
@@ -422,7 +424,7 @@ fn status_color(s: &str) -> Color {
         | "Complete" => Color::Green,
         "Pending" | "Terminating" | "ContainerCreating" | "PodInitializing" | "Updating"
         | "Paused" | "Released" | "Degraded" | "AtLimit" | "Warning" | "Suspended" => Color::Yellow,
-        "ScaledToZero" | "NoNodes" => Color::DarkGray,
+        "ScaledToZero" | "NoNodes" => crate::theme::DIM,
         _ if s.starts_with("Init:") || s.contains("SchedulingDisabled") => Color::Yellow,
         _ => Color::Red,
     }
@@ -517,7 +519,7 @@ fn container_rows(pod: &Pod) -> Vec<ContainerRow> {
                         },
                     )
                 }
-                _ => ("-".into(), Color::DarkGray),
+                _ => ("-".into(), crate::theme::DIM),
             };
             let last = cs
                 .and_then(|s| s.last_state.as_ref()?.terminated.as_ref())
@@ -593,7 +595,7 @@ fn pod_events(pod: &Pod, store: &Store<KubeEvent>) -> Vec<EventRow> {
                 ),
                 kind: e.type_.clone().unwrap_or_default(),
                 reason: e.reason.clone().unwrap_or_default(),
-                message: e.message.clone().unwrap_or_default().replace('\n', " "),
+                message: sanitize::clean(&e.message.clone().unwrap_or_default().replace('\n', " ")),
             };
             (at, row)
         })
@@ -604,7 +606,7 @@ fn pod_events(pod: &Pod, store: &Store<KubeEvent>) -> Vec<EventRow> {
 
 fn field(k: &str, v: Span<'static>) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{k:<10}"), Style::new().fg(Color::DarkGray)),
+        Span::styled(format!("{k:<10}"), Style::new().fg(crate::theme::DIM)),
         v,
     ])
 }
@@ -612,11 +614,15 @@ fn field(k: &str, v: Span<'static>) -> Line<'static> {
 /// Errors often carry a raw JSON body (`... {"kind":"Status","message":"...","reason":"..."}`).
 /// Replace it with `message (reason, code N)`; anything that is not such an object stays as is.
 pub(crate) fn tidy_error(text: &str) -> String {
-    use k8s_openapi::serde_json::{Value, from_str};
+    use k8s_openapi::serde_json::{Deserializer, Value};
     let Some(at) = text.find('{') else {
         return text.to_string();
     };
-    let Ok(Value::Object(o)) = from_str::<Value>(&text[at..]) else {
+    // Only the first JSON value: text after the closing brace must not defeat the parse.
+    let Some(Ok(Value::Object(o))) = Deserializer::from_str(&text[at..])
+        .into_iter::<Value>()
+        .next()
+    else {
         return text.to_string();
     };
     let Some(msg) = ["message", "error", "msg", "detail"]
@@ -640,14 +646,39 @@ pub(crate) fn tidy_error(text: &str) -> String {
     format!("{}{msg}{extra}", &text[..at])
 }
 
+/// Words that mark a status text as a failure.
+const FAILURE_WORDS: [&str; 15] = [
+    "error",
+    "failed",
+    "cannot",
+    "denied",
+    "forbidden",
+    "timed out",
+    "timeout",
+    "refused",
+    "not found",
+    "unauthorized",
+    "conflict",
+    "invalid",
+    "unreachable",
+    "not saved",
+    "not evicted",
+];
+
+fn is_failure(text: &str) -> bool {
+    let low = text.to_lowercase();
+    FAILURE_WORDS.iter().any(|w| low.contains(w))
+}
+
+/// How long a message stays on the bottom line.
+fn notice_ttl(text: &str) -> Duration {
+    Duration::from_secs(if is_failure(text) { 12 } else { 5 })
+}
+
 /// Bottom-line text of a list: red when it reports a failure, plain otherwise.
 fn status_line(status: &str) -> Line<'static> {
-    let status = tidy_error(status);
-    let low = status.to_lowercase();
-    let bad = ["error", "failed", "cannot", "denied", "forbidden"]
-        .iter()
-        .any(|w| low.contains(w));
-    let style = if bad {
+    let status = sanitize::clean(&tidy_error(status));
+    let style = if is_failure(&status) {
         Style::new().fg(Color::Red)
     } else {
         Style::new()
@@ -751,7 +782,7 @@ fn map_table<'a>(
     map: &'a Option<BTreeMap<String, String>>,
     limit: usize,
 ) -> Table<'a> {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let mut rows: Vec<Row> = map
         .iter()
         .flatten()
@@ -1114,9 +1145,9 @@ const HEADER_HEIGHT: u16 = 2;
 fn render_header(frame: &mut Frame, area: Rect, info: &HeaderInfo, crumbs: &[String]) {
     let [bar, trail] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let bold = Style::new().add_modifier(Modifier::BOLD);
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let bar_style = Style::new().bg(Color::Rgb(49, 50, 68));
-    let label = bar_style.fg(Color::DarkGray);
+    let label = bar_style.fg(crate::theme::DIM);
     let value = bar_style.fg(Color::White).add_modifier(Modifier::BOLD);
 
     frame.render_widget(Block::new().style(bar_style), bar);
@@ -1165,7 +1196,7 @@ fn render_header(frame: &mut Frame, area: Rect, info: &HeaderInfo, crumbs: &[Str
 /// Details pane. Namespaces: info + labels + annotations. Pods: info and conditions on top,
 /// containers, events, and small labels/annotations tables at the bottom.
 fn render_details(frame: &mut Frame, area: Rect, d: &Details, sel: &mut TableState, message: &str) {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let head = Style::new().add_modifier(Modifier::BOLD).fg(Color::Yellow);
     let outer = Block::bordered()
         .title(" Details ")
@@ -1719,6 +1750,7 @@ fn parse_args(
 }
 
 /// How `run_app` ended.
+#[allow(clippy::large_enum_variant)] // one value, lives for the whole run
 enum Exit {
     Quit,
     Switch {
@@ -1842,7 +1874,7 @@ async fn patch_message(
         .await
     {
         Ok(_) => done,
-        Err(e) => format!("{name}: {e}"),
+        Err(e) => format!("{name}: update failed: {e}"),
     }
 }
 
@@ -2101,7 +2133,7 @@ fn render_modal(
                             format!(" [{}] {label:<21}", if *on { "x" } else { " " }),
                             row,
                         ),
-                        Span::styled(format!(" {hint}"), Style::new().fg(Color::DarkGray)),
+                        Span::styled(format!(" {hint}"), Style::new().fg(crate::theme::DIM)),
                     ])
                 })
                 .collect();
@@ -2147,7 +2179,7 @@ fn render_modal(
                 Paragraph::new(query.as_str()).block(Block::bordered().title(" Resource ")),
                 input,
             );
-            let dim = Style::new().fg(Color::DarkGray);
+            let dim = Style::new().fg(crate::theme::DIM);
             // Widths come from all matches, not the visible ones, so columns stay put while scrolling.
             let width = |text: fn(&resources::ResourceInfo) -> String| {
                 let longest = res_matches.iter().map(|r| text(r).chars().count()).max();
@@ -2239,7 +2271,7 @@ fn render_modal(
                 Line::from(format!("Scale {kind} \"{key}\"")),
                 Line::raw(""),
                 Line::from(vec![
-                    Span::styled("replicas: ", Style::new().fg(Color::DarkGray)),
+                    Span::styled("replicas: ", Style::new().fg(crate::theme::DIM)),
                     Span::raw(input.as_str()),
                 ]),
             ];
@@ -2266,7 +2298,7 @@ fn render_modal(
                 Line::from(format!("Restart {kind} \"{key}\"?")),
                 Line::from(Span::styled(
                     "its pods are replaced, a few at a time",
-                    Style::new().fg(Color::DarkGray),
+                    Style::new().fg(crate::theme::DIM),
                 )),
                 Line::raw(""),
                 Line::from(vec![
@@ -2484,6 +2516,7 @@ fn edit_obj<K: Kind>(
 }
 
 /// Edit `name` from `store` in $EDITOR, then save it in the background.
+#[allow(clippy::too_many_arguments)]
 fn edit_flow<K: Kind>(
     terminal: &mut DefaultTerminal,
     rt: &tokio::runtime::Handle,
@@ -2553,7 +2586,7 @@ fn filter<'a>(items: &'a [Item], query: &str, matcher: &SkimMatcherV2) -> Vec<&'
             None => column_contains(n, &needle).then_some((None, n)),
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0)); // highest score first, None (column hits) last
+    scored.sort_by_key(|s| std::cmp::Reverse(s.0)); // highest score first, None (column hits) last
     scored.into_iter().map(|(_, n)| n).collect()
 }
 
@@ -2785,11 +2818,11 @@ fn render_list(
         Some(Some(true)) => Some(Span::styled(" metrics ✓ ", Style::new().fg(Color::Green))),
         Some(Some(false)) => Some(Span::styled(
             " metrics n/a ",
-            Style::new().fg(Color::DarkGray),
+            Style::new().fg(crate::theme::DIM),
         )),
         Some(None) => Some(Span::styled(
             " metrics … ",
-            Style::new().fg(Color::DarkGray),
+            Style::new().fg(crate::theme::DIM),
         )),
         None => None,
     };
@@ -2806,6 +2839,7 @@ fn render_list(
     frame.render_stateful_widget(table, area, &mut list.table);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_app(
     terminal: &mut DefaultTerminal,
     store: &Store<Namespace>,
@@ -2860,7 +2894,9 @@ fn run_app(
         .unwrap_or_default();
     let mut yaml: Option<YamlView> = None; // read-only YAML pane, when open
     let mut clipboard: Option<arboard::Clipboard> = None; // created on first copy, kept alive
-    let mut message = notice; // result of the last action, cleared on next key
+    let mut message = notice; // result of the last action; expires after a few seconds, see `notice_ttl`
+    let mut message_seen = String::new(); // to notice when `message` changed
+    let mut message_at = Instant::now(); // when it appeared
 
     let mut saved = state.clone(); // what the file holds right now
     // Reopen where the last run stopped.
@@ -2910,7 +2946,18 @@ fn run_app(
         }
         // Busy status wins over the last message; tick moves every 120ms.
         let tick = (started.elapsed().as_millis() / 120) as usize;
-        let status = activity.status(tick).unwrap_or_else(|| message.clone());
+        let busy = activity.status(tick);
+        let animating = busy.is_some();
+        // A message lives for a few seconds, errors longer; the clock stands still while a busy
+        // status hides it, so it is not gone before it was ever shown.
+        if busy.is_some() || message != message_seen {
+            message_seen.clone_from(&message);
+            message_at = Instant::now();
+        } else if !message.is_empty() && message_at.elapsed() > notice_ttl(&message) {
+            message.clear();
+            message_seen.clear();
+        }
+        let status = busy.unwrap_or_else(|| sanitize::clean(&tidy_error(&message)));
         let in_pods = pods.is_some();
 
         // Mirror what is on screen into `state`; write the file only when something changed.
@@ -2933,10 +2980,10 @@ fn run_app(
             state::Level::Namespaces
         };
         if state != saved {
-            if let Some(path) = state_path {
-                if let Err(e) = state.save(path) {
-                    message = format!("state not saved: {e}");
-                }
+            if let Some(path) = state_path
+                && let Err(e) = state.save(path)
+            {
+                message = format!("state not saved: {e}");
             }
             saved = state.clone(); // also after a failure, so it is not retried every frame
         }
@@ -3162,7 +3209,8 @@ fn run_app(
         })?;
 
         // Wait up to 250ms for a key; on timeout loop again so the UI redraws with fresh data.
-        let wait = 80; // fast enough for the loading wheel too
+        // 80ms keeps the loading wheel smooth; idle, 250ms is plenty for new data and costs a third of the redraws.
+        let wait = if animating { 80 } else { 250 };
         if !event::poll(Duration::from_millis(wait))? {
             continue;
         }
@@ -3170,7 +3218,6 @@ fn run_app(
             continue;
         };
 
-        message.clear();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if let Some(m) = modal.take() {
             // take() empties `modal`; we put a popup back only if it stays open.
@@ -4359,8 +4406,10 @@ mod tests {
                 pods_alloc: Some(110),
             }),
         };
-        let mut m = MetricsState::default();
-        m.available = Some(true);
+        let mut m = MetricsState {
+            available: Some(true),
+            ..Default::default()
+        };
         m.usage.insert(
             "n1".into(),
             Usage {
@@ -4655,5 +4704,110 @@ mod tests {
                 .all(|w| panes::restartable(*w))
         );
         assert!(!panes::restartable(ReplicaSet) && !panes::restartable(Service));
+    }
+
+    fn item(name: &str, status: &str, created: i64) -> Item {
+        Item {
+            name: name.into(),
+            forwarded: false,
+            status: status.into(),
+            created,
+            labels: vec![],
+            pod: None,
+            node: None,
+            extra: None,
+        }
+    }
+
+    fn names(v: &[&Item]) -> Vec<String> {
+        v.iter().map(|i| i.name.clone()).collect()
+    }
+
+    fn list(sort_col: Column, ascending: bool, query: &str) -> ListView {
+        ListView {
+            table: TableState::default(),
+            query: query.into(),
+            sort_col,
+            ascending,
+        }
+    }
+
+    #[test]
+    fn sorts_by_every_column_in_both_directions() {
+        let items = [
+            item("b", "Running", 200),
+            item("c", "Pending", 100),
+            item("a", "Running", 300),
+        ];
+        let m = SkimMatcherV2::default();
+        let order = |col, asc| names(&visible_items(&items, &list(col, asc, ""), &m));
+        assert_eq!(order(Column::Name, true), ["a", "b", "c"]);
+        assert_eq!(order(Column::Name, false), ["c", "b", "a"]);
+        assert_eq!(order(Column::Status, true), ["c", "b", "a"]); // Pending < Running, stable
+        assert_eq!(order(Column::Status, false), ["a", "b", "c"]);
+        // Age ascending = youngest first = newest creation time first
+        assert_eq!(order(Column::Age, true), ["a", "b", "c"]);
+        assert_eq!(order(Column::Age, false), ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn a_query_overrides_the_sort() {
+        let items = [
+            item("web-2", "Running", 1),
+            item("web-10", "Running", 2),
+            item("db", "Running", 3),
+        ];
+        let m = SkimMatcherV2::default();
+        let asc = names(&visible_items(&items, &list(Column::Name, true, "web"), &m));
+        let desc = names(&visible_items(
+            &items,
+            &list(Column::Name, false, "web"),
+            &m,
+        ));
+        assert_eq!(asc, desc, "direction must not matter while searching");
+        assert!(!asc.contains(&"db".to_string()));
+    }
+
+    #[test]
+    fn tidy_error_cases() {
+        let t = super::tidy_error;
+        assert_eq!(t(""), "");
+        assert_eq!(
+            t(r#"{"message":"boom"}"#),
+            "boom",
+            "bare JSON body without reason or code"
+        );
+        assert_eq!(
+            t(r#"x {"error":"denied","code":403} trailing"#),
+            "x denied (code 403)",
+            "text after the JSON must not defeat the parse"
+        );
+        assert_eq!(
+            t(r#"x {"message": 5}"#),
+            r#"x {"message": 5}"#,
+            "non-string message"
+        );
+        assert_eq!(
+            t("a {\"message\":\"cut"),
+            "a {\"message\":\"cut",
+            "truncated body"
+        );
+        assert_eq!(t("line1\nline2"), "line1\nline2");
+    }
+
+    #[test]
+    fn failures_are_recognised_beyond_the_first_five_words() {
+        for bad in [
+            "n1: 2 of 5 pods not evicted: x",
+            "request timed out",
+            "connection refused",
+            "pods not found",
+            "Unauthorized",
+            "state not saved: x",
+        ] {
+            assert!(super::is_failure(bad), "{bad}");
+            assert!(super::notice_ttl(bad) > super::notice_ttl("copied"));
+        }
+        assert!(!super::is_failure("no changes"));
     }
 }
