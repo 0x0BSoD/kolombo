@@ -281,7 +281,7 @@ async fn fetch(client: &Client) -> Snapshot {
 const HISTORY: usize = 360; // one hour at one sample per 10s
 
 pub struct Dashboard {
-    snap: Arc<Mutex<Snapshot>>,
+    snap: Arc<Mutex<Arc<Snapshot>>>, // swapped whole by the poller, so a frame clones a pointer
     task: tokio::task::JoinHandle<()>,
     view: View,
 }
@@ -295,7 +295,7 @@ struct View {
 
 impl Dashboard {
     pub fn open(rt: &tokio::runtime::Handle, client: &Client) -> Self {
-        let snap = Arc::new(Mutex::new(Snapshot::default()));
+        let snap = Arc::new(Mutex::new(Arc::default()));
         let (out, client) = (snap.clone(), client.clone());
         let task = rt.spawn(async move {
             let mut history: VecDeque<u64> = VecDeque::new();
@@ -309,7 +309,7 @@ impl Dashboard {
                     }
                 }
                 fresh.pod_history = history.iter().copied().collect();
-                *out.lock().unwrap() = fresh;
+                *out.lock().unwrap() = Arc::new(fresh);
                 tokio::time::sleep(Duration::from_secs(crate::POLL_SECS)).await;
             }
         });
@@ -321,7 +321,7 @@ impl Dashboard {
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, info: &HeaderInfo, status: &str) {
-        let s = self.snap.lock().unwrap().clone();
+        let s = Arc::clone(&self.snap.lock().unwrap());
         draw(frame, area, &s, info, status, &mut self.view);
     }
 
