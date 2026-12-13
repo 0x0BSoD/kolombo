@@ -3837,7 +3837,11 @@ fn run_app(
                                                         Some(dashboard::Dashboard::open(rt, client))
                                                 }
                                                 resources::Target::Helm => {
-                                                    helm = Some(helm::HelmView::open(rt, client))
+                                                    helm = Some(helm::HelmView::open(
+                                                        rt,
+                                                        client,
+                                                        state.namespace.as_deref(),
+                                                    ))
                                                 }
                                                 _ => {}
                                             }

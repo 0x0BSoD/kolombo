@@ -83,6 +83,20 @@ fn revision_label(s: &Secret) -> u32 {
         .unwrap_or(0)
 }
 
+/// Say what to do about a refused listing, instead of showing the bare API error.
+fn list_error(e: &kube::Error, namespace: Option<&str>) -> String {
+    match (e, namespace) {
+        (kube::Error::Api(status), None) if status.code == 403 => {
+            "not allowed to list Secrets cluster-wide: pick a namespace (Ctrl+n), then open :helm again"
+                .into()
+        }
+        (kube::Error::Api(status), Some(ns)) if status.code == 403 => {
+            format!("not allowed to list Secrets in namespace {ns}")
+        }
+        _ => e.to_string(),
+    }
+}
+
 /// The newest revision of each release (by the `version` label), decoded, sorted by namespace and name.
 pub fn latest(secrets: &[Secret]) -> Vec<Release> {
     let mut newest: HashMap<(String, String), &Secret> = HashMap::new();
@@ -140,14 +154,23 @@ impl Drop for HelmView {
 }
 
 impl HelmView {
-    pub fn open(rt: &tokio::runtime::Handle, client: &Client) -> Self {
+    /// `namespace` is the fallback when listing Secrets cluster-wide is forbidden.
+    pub fn open(rt: &tokio::runtime::Handle, client: &Client, namespace: Option<&str>) -> Self {
         let snap = Arc::new(Mutex::new(Snapshot::default()));
-        let (out, client) = (snap.clone(), client.clone());
+        let (out, client, namespace) = (snap.clone(), client.clone(), namespace.map(String::from));
         let task = rt.spawn(async move {
+            let all: Api<Secret> = Api::all(client.clone());
+            let params = ListParams::default().labels("owner=helm");
             loop {
-                let found = Api::<Secret>::all(client.clone())
-                    .list(&ListParams::default().labels("owner=helm"))
-                    .await;
+                let mut found = all.list(&params).await;
+                // Not allowed to list Secrets cluster-wide: fall back to the namespace the user is in.
+                if let (Err(kube::Error::Api(status)), Some(ns)) = (&found, &namespace)
+                    && status.code == 403
+                {
+                    found = Api::<Secret>::namespaced(client.clone(), ns)
+                        .list(&params)
+                        .await;
+                }
                 *out.lock().unwrap() = match found {
                     // decoding gunzips every newest revision: keep it off the UI thread
                     Ok(list) => Snapshot {
@@ -159,7 +182,7 @@ impl HelmView {
                     },
                     Err(e) => Snapshot {
                         ready: true,
-                        error: Some(e.to_string()),
+                        error: Some(list_error(&e, namespace.as_deref())),
                         releases: vec![],
                     },
                 };
@@ -331,5 +354,17 @@ mod tests {
         assert_eq!(shop.values["replicas"], 2);
         assert_eq!(rels[0].ns, "other"); // sorted by namespace
         assert!(decode(b"!!not base64").is_err());
+    }
+
+    #[test]
+    fn forbidden_listing_says_what_to_do() {
+        let forbidden = |code| {
+            kube::Error::Api(Box::new(
+                kube::core::Status::failure("denied", "Forbidden").with_code(code),
+            ))
+        };
+        assert!(list_error(&forbidden(403), None).contains("pick a namespace"));
+        assert!(list_error(&forbidden(403), Some("a")).contains("namespace a"));
+        assert!(!list_error(&forbidden(500), None).contains("pick a namespace"));
     }
 }
