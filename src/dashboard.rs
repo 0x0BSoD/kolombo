@@ -638,7 +638,12 @@ fn render_events(frame: &mut Frame, area: Rect, s: &Snapshot, status: &str, view
         Constraint::Fill(1),
     ];
     let header = Row::new(["AGE", "OBJECT", "TYPE", "REASON", "MESSAGE"]).style(dim);
-    let mut b = panel(&format!("Recent events ({})", s.events.len()));
+    let title = if s.events.len() >= EVENTS {
+        format!("Recent events (latest {EVENTS})")
+    } else {
+        format!("Recent events ({})", s.events.len())
+    };
+    let mut b = panel(&title);
     if !status.is_empty() {
         b = b.title_bottom(Line::from(format!(" {status} ")).right_aligned());
     }
