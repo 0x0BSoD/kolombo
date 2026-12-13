@@ -9,7 +9,7 @@ use ratatui::{
     layout::{Constraint, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState},
+    widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
 };
 use std::{
     collections::HashSet,
@@ -49,7 +49,7 @@ struct Status {
 /// One listening local port. Dropping it closes the listener and its connections.
 pub struct Forward {
     target: Target,
-    local: u16,
+    pub local: u16,
     remote: u16,
     status: Arc<Mutex<Status>>,
     task: tokio::task::JoinHandle<()>,
@@ -337,9 +337,13 @@ impl Dialog {
     }
 
     pub fn render(&self, frame: &mut Frame) {
-        let area = frame
-            .area()
-            .centered(Constraint::Percentage(60), Constraint::Length(6));
+        // 60% of the screen wide; tall enough for both fields, the hint and the whole error.
+        let width = frame.area().width * 60 / 100;
+        let error_rows = wrapped_rows(&self.error, width.saturating_sub(3));
+        let area = frame.area().centered(
+            Constraint::Length(width),
+            Constraint::Length(5 + error_rows),
+        );
         let field = |label: &str, value: &str, focused: bool| {
             let style = if focused {
                 Style::new().add_modifier(Modifier::REVERSED)
@@ -364,13 +368,38 @@ impl Dialog {
                 Style::new().fg(crate::theme::DIM),
             ),
         ];
+
         let title = format!(" Port forward {}/{} ", self.target.ns, self.target.name);
         frame.render_widget(Clear, area);
         frame.render_widget(
-            Paragraph::new(lines).block(Block::bordered().title(title)),
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered().title(title)),
             area,
         );
+        // the label is 12 wide plus the leading space, then a space inside the field
+        let typed = if self.on_local {
+            &self.local
+        } else {
+            &self.remote
+        };
+        frame.set_cursor_position((
+            area.x + 1 + 13 + 1 + typed.len() as u16,
+            area.y + 1 + u16::from(!self.on_local),
+        ));
     }
+}
+
+/// Lines `text` takes when wrapped to `width` columns (at least one, for the empty row).
+fn wrapped_rows(text: &str, width: u16) -> u16 {
+    let width = usize::from(width.max(1));
+    text.chars().count().div_ceil(width).max(1) as u16
+}
+
+/// The first free loopback port above `port`, to suggest when the wanted one is taken.
+pub fn free_port_after(port: u16) -> Option<u16> {
+    (port.checked_add(1)?..=port.saturating_add(100))
+        .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
 }
 
 // ---- `:pf` pane ---------------------------------------------------------------------------
@@ -511,5 +540,18 @@ mod tests {
                 remote: 80
             }
         ));
+    }
+
+    #[test]
+    fn long_errors_get_rows_and_a_free_port_is_found() {
+        assert_eq!(wrapped_rows("", 40), 1);
+        assert_eq!(wrapped_rows(&"x".repeat(40), 40), 1);
+        assert_eq!(wrapped_rows(&"x".repeat(41), 40), 2);
+        // hold a port, ask for the one below it: the answer must be free and above the request
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let free = free_port_after(port - 1).unwrap();
+        assert!(free > port && free <= port + 100);
+        assert!(std::net::TcpListener::bind(("127.0.0.1", free)).is_ok());
     }
 }

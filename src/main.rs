@@ -37,7 +37,7 @@ use kube::{
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyModifiers},
-    layout::{Constraint, Layout, Rect},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState},
@@ -854,6 +854,7 @@ const HELM_HINTS: Hints = &[
 const PF_HINTS: Hints = &[
     ("j/k", "move"),
     ("^d", "stop forward"),
+    ("y", "copy address"),
     (":", "resource"),
     ("Esc", "back"),
     ("q", "quit"),
@@ -2862,6 +2863,49 @@ fn render_list(
         .block(block)
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
     frame.render_stateful_widget(table, area, &mut list.table);
+    // while the first list is still coming the spinner already says so
+    if visible.is_empty() && !status.contains("loading") {
+        let text = if list.query.is_empty() {
+            "nothing here - Ctrl+n changes namespace".to_string()
+        } else {
+            format!("no match for \"{}\" - Esc clears the search", list.query)
+        };
+        let inner = Block::bordered().inner(area);
+        if inner.height > 3 {
+            // below the header row
+            frame.render_widget(
+                Paragraph::new(text)
+                    .alignment(Alignment::Center)
+                    .style(Style::new().fg(crate::theme::DIM)),
+                Rect {
+                    y: inner.y + 2,
+                    height: 1,
+                    ..inner
+                },
+            );
+        }
+    }
+}
+
+const MIN_WIDTH: u16 = 80;
+const MIN_HEIGHT: u16 = 20;
+
+fn too_small(area: Rect) -> bool {
+    area.width < MIN_WIDTH || area.height < MIN_HEIGHT
+}
+
+/// Below this the tables and dialogs clip or overlap, so say so instead of drawing a mess.
+fn render_too_small(frame: &mut Frame, area: Rect) {
+    let text = format!(
+        "Terminal too small: {}x{}\nneeds at least {MIN_WIDTH}x{MIN_HEIGHT}",
+        area.width, area.height
+    );
+    frame.render_widget(
+        Paragraph::new(text)
+            .alignment(Alignment::Center)
+            .style(Style::new().fg(Color::Yellow)),
+        area.centered_vertically(Constraint::Length(2)),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3177,6 +3221,10 @@ fn run_app(
         };
 
         terminal.draw(|frame| {
+            if too_small(frame.area()) {
+                render_too_small(frame, frame.area());
+                return;
+            }
             let [head, body] =
                 Layout::vertical([Constraint::Length(HEADER_HEIGHT), Constraint::Fill(1)])
                     .areas(frame.area());
@@ -3482,6 +3530,11 @@ fn run_app(
                             }
                             Err(e) => {
                                 dialog.error = format!("cannot listen on {local}: {e}");
+                                if e.kind() == std::io::ErrorKind::AddrInUse
+                                    && let Some(free) = port_forward::free_port_after(local)
+                                {
+                                    dialog.error.push_str(&format!(" - {free} is free"));
+                                }
                                 Some(Modal::PortForward(dialog))
                             }
                         }
@@ -3811,6 +3864,15 @@ fn run_app(
                     if let Some(i) = table.selected().filter(|i| *i < forwards.len()) {
                         let gone = forwards.remove(i); // dropping it stops it
                         message = format!("stopped {}", gone.describe());
+                    }
+                }
+                KeyCode::Char('y') => {
+                    if let Some(f) = table.selected().and_then(|i| forwards.get(i)) {
+                        let url = format!("127.0.0.1:{}", f.local);
+                        message = match copy(&mut clipboard, &url) {
+                            Ok(()) => format!("copied {url}"),
+                            Err(e) => format!("copy failed: {e:#}"),
+                        };
                     }
                 }
                 KeyCode::Char('j') | KeyCode::Down => table.select_next(),
@@ -4884,5 +4946,12 @@ mod tests {
             !ran.load(std::sync::atomic::Ordering::Relaxed),
             "the future must never run"
         );
+    }
+
+    #[test]
+    fn small_terminals_are_detected() {
+        assert!(too_small(Rect::new(0, 0, 79, 40)));
+        assert!(too_small(Rect::new(0, 0, 120, 19)));
+        assert!(!too_small(Rect::new(0, 0, 80, 20)));
     }
 }
