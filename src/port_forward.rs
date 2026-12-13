@@ -61,6 +61,14 @@ impl Drop for Forward {
     }
 }
 
+/// How many forwards are running, and whether any of them reports an error.
+pub fn summary(forwards: &[Forward]) -> (usize, bool) {
+    let failing = forwards
+        .iter()
+        .any(|f| !f.status.lock().unwrap().error.is_empty());
+    (forwards.len(), failing)
+}
+
 impl Forward {
     pub fn describe(&self) -> String {
         let t = &self.target;
@@ -553,5 +561,72 @@ mod tests {
         let free = free_port_after(port - 1).unwrap();
         assert!(free > port && free <= port + 100);
         assert!(std::net::TcpListener::bind(("127.0.0.1", free)).is_ok());
+    }
+
+    fn dialog() -> Dialog {
+        Dialog::new(
+            Target {
+                kind: Kind::Pod,
+                ns: "a".into(),
+                name: "web".into(),
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn dialog_rejects_bad_ports_and_clears_the_error_on_edit() {
+        let mut d = dialog();
+        d.handle_key(KeyCode::Char('0'));
+        assert!(matches!(d.handle_key(KeyCode::Enter), Choice::Stay)); // port 0
+        assert_eq!(d.error, "ports are 1-65535");
+        for c in "99999".chars() {
+            d.handle_key(KeyCode::Char(c));
+        }
+        assert!(d.local.len() <= 5, "at most five digits");
+        assert!(matches!(d.handle_key(KeyCode::Enter), Choice::Stay)); // 099999 > 65535
+        assert!(!d.error.is_empty());
+        d.handle_key(KeyCode::Backspace);
+        assert!(d.error.is_empty(), "typing clears the error");
+        assert!(matches!(dialog().handle_key(KeyCode::Esc), Choice::Cancel));
+        assert!(matches!(d.handle_key(KeyCode::Char('x')), Choice::Stay)); // non-digits are ignored
+    }
+
+    #[test]
+    fn a_forward_holds_its_port_until_dropped() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // a client that never connects: only the listener matters here
+        let client = {
+            let _guard = rt.enter();
+            let config = kube::Config::new("http://127.0.0.1:9".parse().unwrap());
+            Client::try_from(config).unwrap()
+        };
+        let port = free_port_after(41_000).unwrap();
+        let target = || Target {
+            kind: Kind::Pod,
+            ns: "a".into(),
+            name: "web".into(),
+        };
+        let forward = Forward::start(rt.handle(), &client, target(), port, 80).unwrap();
+        let again = Forward::start(rt.handle(), &client, target(), port, 80);
+        assert_eq!(
+            again.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::AddrInUse)
+        );
+        drop(forward);
+        // the abort lands on the runtime thread; wait for the listener to go
+        let freed = (0..50).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        });
+        assert!(
+            freed,
+            "port {port} should be free after the forward is dropped"
+        );
+        assert_eq!(summary(&[]), (0, false));
     }
 }
