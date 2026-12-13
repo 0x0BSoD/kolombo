@@ -854,6 +854,7 @@ const HELM_HINTS: Hints = &[
 const PF_HINTS: Hints = &[
     ("j/k", "move"),
     ("^d", "stop forward"),
+    ("y", "copy address"),
     (":", "resource"),
     ("Esc", "back"),
     ("q", "quit"),
@@ -2862,9 +2863,10 @@ fn render_list(
         .block(block)
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
     frame.render_stateful_widget(table, area, &mut list.table);
-    if visible.is_empty() {
+    // while the first list is still coming the spinner already says so
+    if visible.is_empty() && !status.contains("loading") {
         let text = if list.query.is_empty() {
-            "nothing here (or still loading) - Ctrl+n changes namespace".to_string()
+            "nothing here - Ctrl+n changes namespace".to_string()
         } else {
             format!("no match for \"{}\" - Esc clears the search", list.query)
         };
@@ -3528,6 +3530,11 @@ fn run_app(
                             }
                             Err(e) => {
                                 dialog.error = format!("cannot listen on {local}: {e}");
+                                if e.kind() == std::io::ErrorKind::AddrInUse
+                                    && let Some(free) = port_forward::free_port_after(local)
+                                {
+                                    dialog.error.push_str(&format!(" - {free} is free"));
+                                }
                                 Some(Modal::PortForward(dialog))
                             }
                         }
@@ -3857,6 +3864,15 @@ fn run_app(
                     if let Some(i) = table.selected().filter(|i| *i < forwards.len()) {
                         let gone = forwards.remove(i); // dropping it stops it
                         message = format!("stopped {}", gone.describe());
+                    }
+                }
+                KeyCode::Char('y') => {
+                    if let Some(f) = table.selected().and_then(|i| forwards.get(i)) {
+                        let url = format!("127.0.0.1:{}", f.local);
+                        message = match copy(&mut clipboard, &url) {
+                            Ok(()) => format!("copied {url}"),
+                            Err(e) => format!("copy failed: {e:#}"),
+                        };
                     }
                 }
                 KeyCode::Char('j') | KeyCode::Down => table.select_next(),
