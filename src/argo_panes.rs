@@ -199,7 +199,7 @@ pub fn cells(w: Pane, o: &DynamicObject) -> Vec<(String, Color)> {
             ]
         }
         Pane::AppProject => {
-            let sources = arr(&spec["sourceRepos"]).map(|r| s(r)).collect::<Vec<_>>();
+            let sources = arr(&spec["sourceRepos"]).map(s).collect::<Vec<_>>();
             vec![
                 plain(text(&spec["description"])),
                 plain(if sources.contains(&"*") {

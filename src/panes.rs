@@ -205,7 +205,7 @@ pub(crate) fn images(o: &DynamicObject) -> String {
     let all = pod_containers(o);
     match all.split_first() {
         None => String::new(),
-        Some(((_, first), rest)) if rest.is_empty() => short_image(first),
+        Some(((_, first), [])) => short_image(first),
         Some(((_, first), rest)) => format!("{} +{}", short_image(first), rest.len()),
     }
 }

@@ -643,10 +643,10 @@ impl TreeView {
             KeyCode::Char('g') => self.cursor = 0,
             KeyCode::Char('G') => self.cursor = lines.len().saturating_sub(1),
             KeyCode::Char(' ') | KeyCode::Enter => {
-                if let Some(l) = lines.get(self.cursor).filter(|l| l.has_kids) {
-                    if !self.folded.remove(&l.id) {
-                        self.folded.insert(l.id.clone());
-                    }
+                if let Some(l) = lines.get(self.cursor).filter(|l| l.has_kids)
+                    && !self.folded.remove(&l.id)
+                {
+                    self.folded.insert(l.id.clone());
                 }
             }
             _ => {}

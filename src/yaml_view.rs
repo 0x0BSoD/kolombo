@@ -63,21 +63,19 @@ fn block_end(lines: &[String], i: usize) -> usize {
 
 fn to_lines(value: &Value, show_all: bool) -> Vec<String> {
     let mut v = value.clone();
-    if !show_all {
-        if let Some(meta) = v.get_mut("metadata").and_then(Value::as_mapping_mut) {
-            for k in SERVICE_METADATA {
-                meta.remove(k);
-            }
-            let empty = meta
-                .get_mut("annotations")
-                .and_then(Value::as_mapping_mut)
-                .is_some_and(|a| {
-                    a.remove(LAST_APPLIED);
-                    a.is_empty()
-                });
-            if empty {
-                meta.remove("annotations");
-            }
+    if !show_all && let Some(meta) = v.get_mut("metadata").and_then(Value::as_mapping_mut) {
+        for k in SERVICE_METADATA {
+            meta.remove(k);
+        }
+        let empty = meta
+            .get_mut("annotations")
+            .and_then(Value::as_mapping_mut)
+            .is_some_and(|a| {
+                a.remove(LAST_APPLIED);
+                a.is_empty()
+            });
+        if empty {
+            meta.remove("annotations");
         }
     }
     serde_yaml_ng::to_string(&v)

@@ -1719,6 +1719,7 @@ fn parse_args(
 }
 
 /// How `run_app` ended.
+#[allow(clippy::large_enum_variant)] // one value, lives for the whole run
 enum Exit {
     Quit,
     Switch {
@@ -2484,6 +2485,7 @@ fn edit_obj<K: Kind>(
 }
 
 /// Edit `name` from `store` in $EDITOR, then save it in the background.
+#[allow(clippy::too_many_arguments)]
 fn edit_flow<K: Kind>(
     terminal: &mut DefaultTerminal,
     rt: &tokio::runtime::Handle,
@@ -2553,7 +2555,7 @@ fn filter<'a>(items: &'a [Item], query: &str, matcher: &SkimMatcherV2) -> Vec<&'
             None => column_contains(n, &needle).then_some((None, n)),
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0)); // highest score first, None (column hits) last
+    scored.sort_by_key(|s| std::cmp::Reverse(s.0)); // highest score first, None (column hits) last
     scored.into_iter().map(|(_, n)| n).collect()
 }
 
@@ -2806,6 +2808,7 @@ fn render_list(
     frame.render_stateful_widget(table, area, &mut list.table);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_app(
     terminal: &mut DefaultTerminal,
     store: &Store<Namespace>,
@@ -2933,10 +2936,10 @@ fn run_app(
             state::Level::Namespaces
         };
         if state != saved {
-            if let Some(path) = state_path {
-                if let Err(e) = state.save(path) {
-                    message = format!("state not saved: {e}");
-                }
+            if let Some(path) = state_path
+                && let Err(e) = state.save(path)
+            {
+                message = format!("state not saved: {e}");
             }
             saved = state.clone(); // also after a failure, so it is not retried every frame
         }
@@ -4359,8 +4362,10 @@ mod tests {
                 pods_alloc: Some(110),
             }),
         };
-        let mut m = MetricsState::default();
-        m.available = Some(true);
+        let mut m = MetricsState {
+            available: Some(true),
+            ..Default::default()
+        };
         m.usage.insert(
             "n1".into(),
             Usage {

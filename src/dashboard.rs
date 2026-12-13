@@ -514,7 +514,7 @@ fn render_meters(frame: &mut Frame, area: Rect, s: &Snapshot) {
             color,
         );
     };
-    resource(frame, cpu, "CPU", s.cpu, |v| cpu_text(v), BLUE);
+    resource(frame, cpu, "CPU", s.cpu, cpu_text, BLUE);
     resource(frame, mem, "Memory", s.mem, mem_text, PURPLE);
     meter(
         frame,

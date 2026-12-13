@@ -360,7 +360,7 @@ fn address(o: &DynamicObject) -> String {
     let lb = &o.data["status"]["loadBalancer"]["ingress"][0];
     [&lb["ip"], &lb["hostname"]]
         .into_iter()
-        .map(|v| s(v))
+        .map(s)
         .find(|a| !a.is_empty())
         .unwrap_or_default()
         .to_string()
@@ -699,7 +699,7 @@ fn rule_lines(o: &DynamicObject) -> Vec<Vec<Span<'static>>> {
             } else {
                 matches
             };
-            let to = join(arr(&r["backendRefs"]).map(|b| backend_label(b)), ", ");
+            let to = join(arr(&r["backendRefs"]).map(backend_label), ", ");
             vec![
                 Span::raw(format!("{matches}  ")),
                 Span::styled("→ ", dim()),

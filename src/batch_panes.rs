@@ -56,7 +56,7 @@ fn cron_image_text(o: &DynamicObject) -> String {
     let all = cron_images(o);
     match all.split_first() {
         None => String::new(),
-        Some(((_, first), rest)) if rest.is_empty() => crate::short_image(first),
+        Some(((_, first), [])) => crate::short_image(first),
         Some(((_, first), rest)) => format!("{} +{}", crate::short_image(first), rest.len()),
     }
 }

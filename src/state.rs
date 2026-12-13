@@ -154,17 +154,19 @@ mod tests {
 
     #[test]
     fn published_schema_describes_the_resource_for_reopening() {
-        let mut state = State::default();
-        state.open = Level::Resource;
-        state.resource = ResourceInfo {
-            name: "widgets".into(),
-            kind: "Widget".into(),
-            group: "example.com".into(),
-            version: "v1alpha1".into(),
-            namespaced: true,
+        let state = State {
+            open: Level::Resource,
+            resource: ResourceInfo {
+                name: "widgets".into(),
+                kind: "Widget".into(),
+                group: "example.com".into(),
+                version: "v1alpha1".into(),
+                namespaced: true,
+                ..Default::default()
+            },
+            namespace: Some("team-a".into()),
             ..Default::default()
         };
-        state.namespace = Some("team-a".into());
         let yaml = serde_yaml_ng::to_string(&state).unwrap();
         println!("{yaml}");
         for want in [
