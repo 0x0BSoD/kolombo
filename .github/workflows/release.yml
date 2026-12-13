@@ -15,7 +15,7 @@ jobs:
   check-version:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Tag matches Cargo.toml
         run: |
           crate=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
@@ -34,7 +34,7 @@ jobs:
           - { os: macos-latest, target: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -47,7 +47,7 @@ jobs:
           mkdir "$name"
           cp target/${{ matrix.target }}/release/kolombo LICENSE README.md "$name"/
           tar czf "$name.tar.gz" "$name"
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: kolombo-*.tar.gz
           generate_release_notes: true
