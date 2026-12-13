@@ -524,7 +524,7 @@ pub fn cells(w: Pane, o: &DynamicObject) -> Vec<(String, Color)> {
 // ---------- describe ----------
 
 fn dim() -> Style {
-    Style::new().fg(Color::DarkGray)
+    Style::new().fg(crate::theme::DIM)
 }
 
 fn condition_lines(conds: &Value) -> Vec<Vec<Span<'static>>> {

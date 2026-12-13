@@ -56,7 +56,7 @@ pub fn render(frame: &mut Frame, area: Rect, label: &str) {
     lines.push(Line::default());
     lines.push(Line::styled(
         label.to_string(),
-        Style::new().fg(Color::DarkGray),
+        Style::new().fg(crate::theme::DIM),
     ));
     let rect = area.centered(
         Constraint::Length((w as u16).max(label.chars().count() as u16)),

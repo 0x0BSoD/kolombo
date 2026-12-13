@@ -184,7 +184,7 @@ pub(crate) fn desired(o: &DynamicObject) -> u64 {
 /// Green when everything is up, yellow when partly, grey when nothing is wanted, red when nothing runs.
 pub(crate) fn ratio(ready: u64, want: u64) -> Color {
     match (ready, want) {
-        (_, 0) => Color::DarkGray,
+        (_, 0) => crate::theme::DIM,
         (r, w) if r >= w => Color::Green,
         (0, _) => Color::Red,
         _ => Color::Yellow,
@@ -476,7 +476,7 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
         return crate::core_panes::info_rows(w, o);
     }
     let (spec, st) = (&o.data["spec"], &o.data["status"]);
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let mut rows = Vec::new();
     let status = status(w, o);
     if !status.is_empty() {

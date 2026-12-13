@@ -319,7 +319,7 @@ impl LogView {
             frame.render_widget(Paragraph::new(rows), area);
             return;
         }
-        let dim = Style::new().fg(Color::DarkGray);
+        let dim = Style::new().fg(crate::theme::DIM);
         let on = Style::new().add_modifier(Modifier::BOLD).fg(Color::Yellow);
         let choice = |label: &str, range: Range| {
             Span::styled(
@@ -387,7 +387,7 @@ impl Fmt {
     }
 
     fn rows(&self, l: &LogLine, names: &[String]) -> Vec<Line<'static>> {
-        let dim = Style::new().fg(Color::DarkGray);
+        let dim = Style::new().fg(crate::theme::DIM);
         let text = clean(&l.text);
         let mut head = if self.bare {
             vec![]
@@ -454,7 +454,7 @@ fn clean(s: &str) -> String {
 fn text_style(t: &str, note: bool) -> Style {
     if note {
         return Style::new()
-            .fg(Color::DarkGray)
+            .fg(crate::theme::DIM)
             .add_modifier(Modifier::ITALIC);
     }
     let has = |needles: &[&str]| needles.iter().any(|n| t.contains(n));

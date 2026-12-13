@@ -15,6 +15,7 @@ mod port_forward;
 mod resources;
 mod spinner;
 mod state;
+mod theme;
 mod tree_view;
 mod yaml_view;
 
@@ -252,7 +253,7 @@ const BAR_CELLS: usize = 6;
 /// else the request; with neither (or no metrics) only the dim track shows.
 fn usage_bar(used: Option<u64>, req: Option<u64>, lim: Option<u64>) -> Line<'static> {
     const LEVELS: [char; 9] = ['⣀', '⡀', '⣀', '⣄', '⣤', '⣦', '⣶', '⣷', '⣿'];
-    let track = Style::new().fg(Color::DarkGray);
+    let track = Style::new().fg(crate::theme::DIM);
     let ratio = match (used, lim.or(req)) {
         (Some(u), Some(d)) if d > 0 => (u as f64 / d as f64).min(1.0),
         _ => return Line::from(Span::styled("⣀".repeat(BAR_CELLS), track)),
@@ -422,7 +423,7 @@ fn status_color(s: &str) -> Color {
         | "Complete" => Color::Green,
         "Pending" | "Terminating" | "ContainerCreating" | "PodInitializing" | "Updating"
         | "Paused" | "Released" | "Degraded" | "AtLimit" | "Warning" | "Suspended" => Color::Yellow,
-        "ScaledToZero" | "NoNodes" => Color::DarkGray,
+        "ScaledToZero" | "NoNodes" => crate::theme::DIM,
         _ if s.starts_with("Init:") || s.contains("SchedulingDisabled") => Color::Yellow,
         _ => Color::Red,
     }
@@ -517,7 +518,7 @@ fn container_rows(pod: &Pod) -> Vec<ContainerRow> {
                         },
                     )
                 }
-                _ => ("-".into(), Color::DarkGray),
+                _ => ("-".into(), crate::theme::DIM),
             };
             let last = cs
                 .and_then(|s| s.last_state.as_ref()?.terminated.as_ref())
@@ -604,7 +605,7 @@ fn pod_events(pod: &Pod, store: &Store<KubeEvent>) -> Vec<EventRow> {
 
 fn field(k: &str, v: Span<'static>) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{k:<10}"), Style::new().fg(Color::DarkGray)),
+        Span::styled(format!("{k:<10}"), Style::new().fg(crate::theme::DIM)),
         v,
     ])
 }
@@ -755,7 +756,7 @@ fn map_table<'a>(
     map: &'a Option<BTreeMap<String, String>>,
     limit: usize,
 ) -> Table<'a> {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let mut rows: Vec<Row> = map
         .iter()
         .flatten()
@@ -1118,9 +1119,9 @@ const HEADER_HEIGHT: u16 = 2;
 fn render_header(frame: &mut Frame, area: Rect, info: &HeaderInfo, crumbs: &[String]) {
     let [bar, trail] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let bold = Style::new().add_modifier(Modifier::BOLD);
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let bar_style = Style::new().bg(Color::Rgb(49, 50, 68));
-    let label = bar_style.fg(Color::DarkGray);
+    let label = bar_style.fg(crate::theme::DIM);
     let value = bar_style.fg(Color::White).add_modifier(Modifier::BOLD);
 
     frame.render_widget(Block::new().style(bar_style), bar);
@@ -1169,7 +1170,7 @@ fn render_header(frame: &mut Frame, area: Rect, info: &HeaderInfo, crumbs: &[Str
 /// Details pane. Namespaces: info + labels + annotations. Pods: info and conditions on top,
 /// containers, events, and small labels/annotations tables at the bottom.
 fn render_details(frame: &mut Frame, area: Rect, d: &Details, sel: &mut TableState, message: &str) {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let head = Style::new().add_modifier(Modifier::BOLD).fg(Color::Yellow);
     let outer = Block::bordered()
         .title(" Details ")
@@ -2106,7 +2107,7 @@ fn render_modal(
                             format!(" [{}] {label:<21}", if *on { "x" } else { " " }),
                             row,
                         ),
-                        Span::styled(format!(" {hint}"), Style::new().fg(Color::DarkGray)),
+                        Span::styled(format!(" {hint}"), Style::new().fg(crate::theme::DIM)),
                     ])
                 })
                 .collect();
@@ -2152,7 +2153,7 @@ fn render_modal(
                 Paragraph::new(query.as_str()).block(Block::bordered().title(" Resource ")),
                 input,
             );
-            let dim = Style::new().fg(Color::DarkGray);
+            let dim = Style::new().fg(crate::theme::DIM);
             // Widths come from all matches, not the visible ones, so columns stay put while scrolling.
             let width = |text: fn(&resources::ResourceInfo) -> String| {
                 let longest = res_matches.iter().map(|r| text(r).chars().count()).max();
@@ -2244,7 +2245,7 @@ fn render_modal(
                 Line::from(format!("Scale {kind} \"{key}\"")),
                 Line::raw(""),
                 Line::from(vec![
-                    Span::styled("replicas: ", Style::new().fg(Color::DarkGray)),
+                    Span::styled("replicas: ", Style::new().fg(crate::theme::DIM)),
                     Span::raw(input.as_str()),
                 ]),
             ];
@@ -2271,7 +2272,7 @@ fn render_modal(
                 Line::from(format!("Restart {kind} \"{key}\"?")),
                 Line::from(Span::styled(
                     "its pods are replaced, a few at a time",
-                    Style::new().fg(Color::DarkGray),
+                    Style::new().fg(crate::theme::DIM),
                 )),
                 Line::raw(""),
                 Line::from(vec![
@@ -2791,11 +2792,11 @@ fn render_list(
         Some(Some(true)) => Some(Span::styled(" metrics ✓ ", Style::new().fg(Color::Green))),
         Some(Some(false)) => Some(Span::styled(
             " metrics n/a ",
-            Style::new().fg(Color::DarkGray),
+            Style::new().fg(crate::theme::DIM),
         )),
         Some(None) => Some(Span::styled(
             " metrics … ",
-            Style::new().fg(Color::DarkGray),
+            Style::new().fg(crate::theme::DIM),
         )),
         None => None,
     };

@@ -151,7 +151,7 @@ pub fn cells(w: Pane, o: &DynamicObject) -> Vec<(String, Color)> {
 
 pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
     let (spec, st) = (&o.data["spec"], &o.data["status"]);
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let mut rows = Vec::new();
     let status = status(w, o);
     if !status.is_empty() {

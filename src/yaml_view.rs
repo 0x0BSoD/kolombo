@@ -99,7 +99,7 @@ fn split_key(s: &str) -> Option<(&str, &str)> {
 fn value_style(v: &str) -> Style {
     let color = match v {
         "true" | "false" => Color::Magenta,
-        "null" | "~" => Color::DarkGray,
+        "null" | "~" => crate::theme::DIM,
         _ if v.starts_with(|c: char| c.is_ascii_digit() || c == '-')
             && v.parse::<f64>().is_ok() =>
         {
@@ -111,7 +111,7 @@ fn value_style(v: &str) -> Style {
 }
 
 fn highlight(line: &str) -> Vec<Span<'static>> {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let trimmed = line.trim_start();
     let mut spans = vec![Span::raw(line[..line.len() - trimmed.len()].to_string())];
     let mut rest = trimmed;
@@ -193,7 +193,7 @@ impl YamlView {
             self.scroll = self.cursor + 1 - self.height;
         }
         let (lo, end) = self.range(&vis);
-        let dim = Style::new().fg(Color::DarkGray);
+        let dim = Style::new().fg(crate::theme::DIM);
 
         let rows: Vec<Line> = vis
             .iter()

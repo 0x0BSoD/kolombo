@@ -388,7 +388,7 @@ fn draw(
 
 fn panel(title: &str) -> Block<'static> {
     let b = Block::bordered()
-        .border_style(Style::new().fg(Color::DarkGray))
+        .border_style(Style::new().fg(crate::theme::DIM))
         .padding(Padding::horizontal(1));
     if title.is_empty() {
         b
@@ -402,7 +402,7 @@ fn panel(title: &str) -> Block<'static> {
 
 fn render_cluster(frame: &mut Frame, area: Rect, s: &Snapshot, info: &HeaderInfo) {
     let bold = Style::new().add_modifier(Modifier::BOLD);
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let (ready, total) = s.nodes;
     let all_ready = s.workloads.iter().all(|(_, r, t)| r >= t);
     let health = if ready < total {
@@ -481,7 +481,7 @@ pub(crate) fn meter(
             "▓".repeat(r - u),
             Style::new().fg(color).add_modifier(Modifier::DIM),
         ),
-        Span::styled("░".repeat(w - r), Style::new().fg(Color::DarkGray)),
+        Span::styled("░".repeat(w - r), Style::new().fg(crate::theme::DIM)),
     ]);
     frame.render_widget(Paragraph::new(line), bar);
 }
@@ -536,7 +536,7 @@ fn render_workloads(frame: &mut Frame, area: Rect, s: &Snapshot) {
         .split(inner);
     for ((name, ready, total), at) in s.workloads.iter().zip(cards.iter()) {
         let verdict = if *total == 0 {
-            Span::styled("none", Style::new().fg(Color::DarkGray))
+            Span::styled("none", Style::new().fg(crate::theme::DIM))
         } else if ready >= total {
             Span::styled(
                 "✓",
@@ -570,7 +570,7 @@ fn render_readiness(frame: &mut Frame, area: Rect, s: &Snapshot) {
     if n < 2 {
         frame.render_widget(
             Paragraph::new("collecting samples…")
-                .style(Style::new().fg(Color::DarkGray))
+                .style(Style::new().fg(crate::theme::DIM))
                 .block(b),
             area,
         );
@@ -587,7 +587,7 @@ fn render_readiness(frame: &mut Frame, area: Rect, s: &Snapshot) {
         *s.pod_history.iter().max().unwrap() as f64,
     );
     let (lo, hi) = (lo - 1.0, hi + 1.0); // headroom so a flat line is not glued to the frame
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let set = Dataset::default()
         .marker(Marker::Braille)
         .graph_type(GraphType::Line)
@@ -605,7 +605,7 @@ fn render_readiness(frame: &mut Frame, area: Rect, s: &Snapshot) {
 }
 
 fn render_events(frame: &mut Frame, area: Rect, s: &Snapshot, status: &str, view: &mut View) {
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let now = jiff::Timestamp::now().as_second();
     let rows: Vec<Row> = s
         .events
@@ -666,12 +666,12 @@ fn render_detail(frame: &mut Frame, area: Rect, s: &Snapshot, view: &View) {
         .and_then(|id| s.events.iter().find(|e| &e.id == id))
     else {
         frame.render_widget(
-            Paragraph::new("no events").style(Style::new().fg(Color::DarkGray)),
+            Paragraph::new("no events").style(Style::new().fg(crate::theme::DIM)),
             inner,
         );
         return;
     };
-    let dim = Style::new().fg(Color::DarkGray);
+    let dim = Style::new().fg(crate::theme::DIM);
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let clock = jiff::Timestamp::from_second(e.at)
         .map(|t| {
