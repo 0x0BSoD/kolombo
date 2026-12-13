@@ -10,7 +10,7 @@ repository = "https://github.com/0x0BSoD/kolombo"
 [dependencies]
 anyhow = "1.0.105"
 arboard = "3.7.0"
-base64 = "0.22"
+base64 = "0.23"
 flate2 = "1"
 futures = "0.3.34"
 fuzzy-matcher = "0.3.7"
