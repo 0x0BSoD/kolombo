@@ -1446,7 +1446,7 @@ struct PodLevel {
     store: Store<Pod>,
     task: tokio::task::JoinHandle<()>, // drives the watcher stream
     loading: u64,                      // Activity id of the "loading pods" spinner
-    metrics: Arc<Mutex<MetricsState>>, // written by `metrics_task`, read every frame
+    metrics: Arc<Mutex<Arc<MetricsState>>>, // swapped whole by `metrics_task`; a frame clones a pointer
     metrics_task: tokio::task::JoinHandle<()>,
     history: Arc<Mutex<History>>, // written by `metrics_task`, read by the container pane
     events: Store<KubeEvent>,     // pod events of the namespace, for the details view
@@ -1538,7 +1538,7 @@ fn open_pods(
         });
     }
     // metrics-server only samples every ~15-60s, so poll slowly. Errors mean "not available".
-    let metrics = Arc::new(Mutex::new(MetricsState::default()));
+    let metrics: Arc<Mutex<Arc<MetricsState>>> = Arc::default();
     let history: Arc<Mutex<History>> = Arc::default();
     let metrics_task = {
         let (client, ns, metrics, history) = (
@@ -1569,9 +1569,8 @@ fn open_pods(
                 }
                 {
                     // The lock is released at the end of this block, before the sleep.
-                    let mut m = metrics.lock().unwrap();
-                    m.available = Some(result.is_ok());
-                    m.usage = result
+                    let available = Some(result.is_ok());
+                    let usage = result
                         .unwrap_or_default()
                         .into_iter()
                         .map(|(pod, cs)| {
@@ -1583,6 +1582,7 @@ fn open_pods(
                             (pod, total)
                         })
                         .collect();
+                    *metrics.lock().unwrap() = Arc::new(MetricsState { available, usage });
                 }
                 tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
             }
@@ -2966,8 +2966,9 @@ fn run_app(
             None => store.state().iter().map(|o| ns_item(o)).collect(),
         };
         // Copy of the latest usage numbers (cloned so the lock isn't held while drawing).
-        let metrics: Option<MetricsState> =
-            pods.as_ref().map(|p| p.metrics.lock().unwrap().clone());
+        let metrics: Option<Arc<MetricsState>> = pods
+            .as_ref()
+            .map(|p| Arc::clone(&p.metrics.lock().unwrap()));
         // Rows of the open namespace picker, best fuzzy match first. "all namespaces" is not in here:
         // it is always row 0, whatever is typed.
         let ns_matches: Vec<String> = match &modal {
@@ -3135,7 +3136,7 @@ fn run_app(
                 render_details(frame, body, d, &mut container_sel, &status);
             } else {
                 let kind = metrics
-                    .as_ref()
+                    .as_deref()
                     .map_or(ListKind::Namespaces, ListKind::Pods);
                 render_list(frame, body, kind, &visible, items.len(), list, &status);
             }
