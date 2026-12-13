@@ -1,6 +1,6 @@
 [package]
 name = "kolombo"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 authors = ["Aleksandr Simonov <zlodey23@gmail.com>"]
 description = "Kolombo - Kubernetes explorer"
@@ -19,7 +19,13 @@ kube = { version = "5.1.0", features = ["runtime", "client", "ws"] }
 ratatui = "0.30.2"
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10.0"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
+tokio = { version = "1.54.1", features = [
+  "macros",
+  "rt-multi-thread",
+  "time",
+  "net",
+  "io-util",
+] }
 
 [profile.release]
 lto = "thin"
