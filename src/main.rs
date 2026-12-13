@@ -647,7 +647,7 @@ pub(crate) fn tidy_error(text: &str) -> String {
 }
 
 /// Words that mark a status text as a failure.
-const FAILURE_WORDS: [&str; 15] = [
+const FAILURE_WORDS: [&str; 16] = [
     "error",
     "failed",
     "cannot",
@@ -663,6 +663,7 @@ const FAILURE_WORDS: [&str; 15] = [
     "unreachable",
     "not saved",
     "not evicted",
+    "read-only",
 ];
 
 fn is_failure(text: &str) -> bool {
@@ -1156,6 +1157,10 @@ fn render_header(frame: &mut Frame, area: Rect, info: &HeaderInfo, crumbs: &[Str
         Span::styled(" KOLOMBO ", bold.bg(Color::Cyan).fg(Color::Black)),
         Span::styled("  context ", label),
         Span::styled(info.context.clone(), value),
+        Span::styled(
+            if readonly() { "  READ-ONLY " } else { "" },
+            bold.bg(Color::Yellow).fg(Color::Black),
+        ),
     ]);
     let right = Line::from(vec![
         Span::styled("k8s ", label),
@@ -1725,6 +1730,13 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// `[-n|--namespace NAME] [RESOURCE]`
+/// Set by `--readonly`: every action that changes the cluster is refused.
+static READONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn readonly() -> bool {
+    READONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn parse_args(
     args: impl Iterator<Item = String>,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
@@ -1738,11 +1750,15 @@ fn parse_args(
             );
         } else if let Some(v) = a.strip_prefix("--namespace=") {
             namespace = Some(v.to_string());
+        } else if a == "--readonly" || a == "--read-only" {
+            READONLY.store(true, std::sync::atomic::Ordering::Relaxed);
         } else if a.starts_with('-') {
-            anyhow::bail!("unknown option: {a}\nusage: kolombo [-n NAMESPACE] [RESOURCE]");
+            anyhow::bail!(
+                "unknown option: {a}\nusage: kolombo [--readonly] [-n NAMESPACE] [RESOURCE]"
+            );
         } else if resource.replace(a).is_some() {
             anyhow::bail!(
-                "only one resource argument is allowed\nusage: kolombo [-n NAMESPACE] [RESOURCE]"
+                "only one resource argument is allowed\nusage: kolombo [--readonly] [-n NAMESPACE] [RESOURCE]"
             );
         }
     }
@@ -2437,6 +2453,15 @@ fn spawn_op(
     label: String,
     fut: impl Future<Output = String> + Send + 'static,
 ) {
+    if readonly() {
+        // The future is dropped unpolled, so nothing reaches the cluster. This is the one choke
+        // point for delete, create, scale, restart, edit-save, cordon and drain.
+        let _ = tx.send(Done {
+            id: u64::MAX, // matches no Activity entry
+            message: Some(format!("read-only mode: not done: {label}")),
+        });
+        return;
+    }
     let id = activity.start(label);
     let tx = tx.clone();
     rt.spawn(async move {
@@ -4208,7 +4233,13 @@ fn run_app(
             };
             yaml = value.map(|v| YamlView::new(name, v));
         }
-        if let Some(name) = edit_target {
+        if let Some(name) = edit_target.filter(|_| {
+            let blocked = readonly();
+            if blocked {
+                message = "read-only mode: editing is disabled".into();
+            }
+            !blocked
+        }) {
             match &pods {
                 Some(p) => edit_flow(
                     terminal,
@@ -4809,5 +4840,49 @@ mod tests {
             assert!(super::notice_ttl(bad) > super::notice_ttl("copied"));
         }
         assert!(!super::is_failure("no changes"));
+    }
+
+    #[test]
+    fn readonly_flag_is_parsed_and_blocks_operations() {
+        let args = ["--readonly", "-n", "kube-system", "po"].map(String::from);
+        let (ns, res) = parse_args(args.into_iter()).unwrap();
+        assert_eq!(
+            (ns.as_deref(), res.as_deref()),
+            (Some("kube-system"), Some("po"))
+        );
+        assert!(readonly());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut activity = Activity {
+            items: vec![],
+            next: 0,
+        };
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        spawn_op(
+            rt.handle(),
+            &tx,
+            &mut activity,
+            "deleting x".into(),
+            async move {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                String::new()
+            },
+        );
+        let done = rx.try_recv().unwrap();
+        READONLY.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(done.message.unwrap().contains("read-only mode"));
+        assert!(
+            activity.status(0).is_none(),
+            "no activity entry for a refused op"
+        );
+        rt.block_on(async { tokio::task::yield_now().await });
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::Relaxed),
+            "the future must never run"
+        );
     }
 }
