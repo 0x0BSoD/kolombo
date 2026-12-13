@@ -647,7 +647,7 @@ pub(crate) fn tidy_error(text: &str) -> String {
 }
 
 /// Words that mark a status text as a failure.
-const FAILURE_WORDS: [&str; 14] = [
+const FAILURE_WORDS: [&str; 15] = [
     "error",
     "failed",
     "cannot",
@@ -662,6 +662,7 @@ const FAILURE_WORDS: [&str; 14] = [
     "invalid",
     "unreachable",
     "not saved",
+    "not evicted",
 ];
 
 fn is_failure(text: &str) -> bool {
@@ -1873,7 +1874,7 @@ async fn patch_message(
         .await
     {
         Ok(_) => done,
-        Err(e) => format!("{name}: {e}"),
+        Err(e) => format!("{name}: update failed: {e}"),
     }
 }
 
@@ -4797,6 +4798,7 @@ mod tests {
     #[test]
     fn failures_are_recognised_beyond_the_first_five_words() {
         for bad in [
+            "n1: 2 of 5 pods not evicted: x",
             "request timed out",
             "connection refused",
             "pods not found",
