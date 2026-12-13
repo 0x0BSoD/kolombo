@@ -907,4 +907,34 @@ mod tests {
         }
         assert_eq!(view.sel_id.as_deref(), Some("a"));
     }
+
+    #[test]
+    fn events_are_newest_first_and_capped() {
+        let events = (0..EVENTS as i64 + 25)
+            .map(|i| {
+                parse::<Event>(&format!(
+                    r#"{{"metadata":{{"name":"e{i}","namespace":"d"}},"involvedObject":{{}},"lastTimestamp":"2026-01-01T00:{:02}:{:02}Z"}}"#,
+                    i / 60,
+                    i % 60
+                ))
+            })
+            .collect();
+        let snap = summarize(
+            &Raw {
+                events,
+                ..Default::default()
+            },
+            vec![],
+        );
+        assert_eq!(snap.events.len(), EVENTS);
+        assert!(
+            snap.events.windows(2).all(|w| w[0].at >= w[1].at),
+            "newest first"
+        );
+        assert_eq!(
+            snap.events[0].id,
+            format!("d/e{}", EVENTS + 24),
+            "the newest survives the cap"
+        );
+    }
 }

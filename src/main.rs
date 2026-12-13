@@ -612,11 +612,15 @@ fn field(k: &str, v: Span<'static>) -> Line<'static> {
 /// Errors often carry a raw JSON body (`... {"kind":"Status","message":"...","reason":"..."}`).
 /// Replace it with `message (reason, code N)`; anything that is not such an object stays as is.
 pub(crate) fn tidy_error(text: &str) -> String {
-    use k8s_openapi::serde_json::{Value, from_str};
+    use k8s_openapi::serde_json::{Deserializer, Value};
     let Some(at) = text.find('{') else {
         return text.to_string();
     };
-    let Ok(Value::Object(o)) = from_str::<Value>(&text[at..]) else {
+    // Only the first JSON value: text after the closing brace must not defeat the parse.
+    let Some(Ok(Value::Object(o))) = Deserializer::from_str(&text[at..])
+        .into_iter::<Value>()
+        .next()
+    else {
         return text.to_string();
     };
     let Some(msg) = ["message", "error", "msg", "detail"]
@@ -4660,5 +4664,94 @@ mod tests {
                 .all(|w| panes::restartable(*w))
         );
         assert!(!panes::restartable(ReplicaSet) && !panes::restartable(Service));
+    }
+
+    fn item(name: &str, status: &str, created: i64) -> Item {
+        Item {
+            name: name.into(),
+            forwarded: false,
+            status: status.into(),
+            created,
+            labels: vec![],
+            pod: None,
+            node: None,
+            extra: None,
+        }
+    }
+
+    fn names(v: &[&Item]) -> Vec<String> {
+        v.iter().map(|i| i.name.clone()).collect()
+    }
+
+    fn list(sort_col: Column, ascending: bool, query: &str) -> ListView {
+        ListView {
+            table: TableState::default(),
+            query: query.into(),
+            sort_col,
+            ascending,
+        }
+    }
+
+    #[test]
+    fn sorts_by_every_column_in_both_directions() {
+        let items = [
+            item("b", "Running", 200),
+            item("c", "Pending", 100),
+            item("a", "Running", 300),
+        ];
+        let m = SkimMatcherV2::default();
+        let order = |col, asc| names(&visible_items(&items, &list(col, asc, ""), &m));
+        assert_eq!(order(Column::Name, true), ["a", "b", "c"]);
+        assert_eq!(order(Column::Name, false), ["c", "b", "a"]);
+        assert_eq!(order(Column::Status, true), ["c", "b", "a"]); // Pending < Running, stable
+        assert_eq!(order(Column::Status, false), ["a", "b", "c"]);
+        // Age ascending = youngest first = newest creation time first
+        assert_eq!(order(Column::Age, true), ["a", "b", "c"]);
+        assert_eq!(order(Column::Age, false), ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn a_query_overrides_the_sort() {
+        let items = [
+            item("web-2", "Running", 1),
+            item("web-10", "Running", 2),
+            item("db", "Running", 3),
+        ];
+        let m = SkimMatcherV2::default();
+        let asc = names(&visible_items(&items, &list(Column::Name, true, "web"), &m));
+        let desc = names(&visible_items(
+            &items,
+            &list(Column::Name, false, "web"),
+            &m,
+        ));
+        assert_eq!(asc, desc, "direction must not matter while searching");
+        assert!(!asc.contains(&"db".to_string()));
+    }
+
+    #[test]
+    fn tidy_error_cases() {
+        let t = super::tidy_error;
+        assert_eq!(t(""), "");
+        assert_eq!(
+            t(r#"{"message":"boom"}"#),
+            "boom",
+            "bare JSON body without reason or code"
+        );
+        assert_eq!(
+            t(r#"x {"error":"denied","code":403} trailing"#),
+            "x denied (code 403)",
+            "text after the JSON must not defeat the parse"
+        );
+        assert_eq!(
+            t(r#"x {"message": 5}"#),
+            r#"x {"message": 5}"#,
+            "non-string message"
+        );
+        assert_eq!(
+            t("a {\"message\":\"cut"),
+            "a {\"message\":\"cut",
+            "truncated body"
+        );
+        assert_eq!(t("line1\nline2"), "line1\nline2");
     }
 }
