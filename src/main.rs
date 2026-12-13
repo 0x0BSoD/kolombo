@@ -13,6 +13,7 @@ mod nodes;
 mod panes;
 mod port_forward;
 mod resources;
+mod sanitize;
 mod spinner;
 mod state;
 mod theme;
@@ -594,7 +595,7 @@ fn pod_events(pod: &Pod, store: &Store<KubeEvent>) -> Vec<EventRow> {
                 ),
                 kind: e.type_.clone().unwrap_or_default(),
                 reason: e.reason.clone().unwrap_or_default(),
-                message: e.message.clone().unwrap_or_default().replace('\n', " "),
+                message: sanitize::clean(&e.message.clone().unwrap_or_default().replace('\n', " ")),
             };
             (at, row)
         })
@@ -675,7 +676,7 @@ fn notice_ttl(text: &str) -> Duration {
 
 /// Bottom-line text of a list: red when it reports a failure, plain otherwise.
 fn status_line(status: &str) -> Line<'static> {
-    let status = tidy_error(status);
+    let status = sanitize::clean(&tidy_error(status));
     let style = if is_failure(&status) {
         Style::new().fg(Color::Red)
     } else {
@@ -2955,7 +2956,7 @@ fn run_app(
             message.clear();
             message_seen.clear();
         }
-        let status = busy.unwrap_or_else(|| tidy_error(&message));
+        let status = busy.unwrap_or_else(|| sanitize::clean(&tidy_error(&message)));
         let in_pods = pods.is_some();
 
         // Mirror what is on screen into `state`; write the file only when something changed.

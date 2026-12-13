@@ -388,7 +388,7 @@ impl Fmt {
 
     fn rows(&self, l: &LogLine, names: &[String]) -> Vec<Line<'static>> {
         let dim = Style::new().fg(crate::theme::DIM);
-        let text = clean(&l.text);
+        let text = crate::sanitize::clean(&l.text);
         let mut head = if self.bare {
             vec![]
         } else {
@@ -427,28 +427,6 @@ impl Fmt {
             })
             .collect()
     }
-}
-
-/// Raw container output can hold colors and control codes that would garble the terminal.
-fn clean(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' => {
-                // skip an escape sequence: ESC [ ... final letter
-                for n in chars.by_ref() {
-                    if n.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            '\t' => out.push_str("    "),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn text_style(t: &str, note: bool) -> Style {
@@ -494,11 +472,6 @@ mod tests {
             .map(|l| l.text.clone())
             .collect();
         assert_eq!(texts, ["first", "second"]);
-    }
-
-    #[test]
-    fn strips_escape_codes() {
-        assert_eq!(clean("\x1b[31mred\x1b[0m\tx\r"), "red    x");
     }
 
     #[test]
