@@ -516,7 +516,6 @@ async fn build(client: &Client, src: &Source) -> Result<Tree, String> {
 
 pub enum Act {
     Close,
-    Quit,
     Command,
 }
 
@@ -633,8 +632,7 @@ impl TreeView {
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Act> {
         let lines = self.lines();
         match key.code {
-            KeyCode::Esc => return Some(Act::Close),
-            KeyCode::Char('q') => return Some(Act::Quit),
+            KeyCode::Esc | KeyCode::Char('q') => return Some(Act::Close),
             KeyCode::Char(':') => return Some(Act::Command),
             KeyCode::Char('j') | KeyCode::Down => {
                 self.cursor = (self.cursor + 1).min(lines.len().saturating_sub(1))

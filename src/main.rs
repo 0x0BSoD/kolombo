@@ -840,23 +840,20 @@ const TREE_HINTS: Hints = &[
     ("g/G", "top/bottom"),
     ("Space", "fold"),
     (":", "resource"),
-    ("Esc", "back"),
-    ("q", "quit"),
+    ("Esc/q", "back"),
 ];
 const HELM_HINTS: Hints = &[
     ("Enter", "resource tree"),
     ("y", "values"),
     ("j/k", "move"),
     (":", "resource"),
-    ("Esc", "dashboard"),
-    ("q", "quit"),
+    ("Esc/q", "dashboard"),
 ];
 const PF_HINTS: Hints = &[
     ("j/k", "move"),
     ("^d", "stop forward"),
     (":", "resource"),
-    ("Esc", "back"),
-    ("q", "quit"),
+    ("Esc/q", "back"),
 ];
 const SERVICE_HINTS: Hints = &[
     ("Enter", "pods"),
@@ -918,8 +915,7 @@ const POD_HINTS: Hints = &[
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
-    ("Esc", "back"),
-    ("q", "quit"),
+    ("Esc/q", "back"),
 ];
 const DETAILS_HINTS: Hints = &[
     ("e", "edit"),
@@ -1004,8 +1000,7 @@ const GENERIC_HINTS_NS: Hints = &[
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
-    ("Esc", "back"),
-    ("q", "quit"),
+    ("Esc/q", "back"),
 ];
 const GENERIC_DETAILS_HINTS_NS: Hints = &[
     ("^n", "namespace"),
@@ -1119,8 +1114,7 @@ const GENERIC_HINTS: Hints = &[
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
-    ("Esc", "back"),
-    ("q", "quit"),
+    ("Esc/q", "back"),
 ];
 const GENERIC_DETAILS_HINTS: Hints = &[
     (":", "resource"),
@@ -1896,6 +1890,7 @@ async fn patch_message(
 
 /// A popup that grabs all keys until closed.
 enum Modal {
+    Quit(usize), // live port forwards that quitting would stop
     Delete {
         name: String,
         kind: String,
@@ -2296,6 +2291,27 @@ fn render_modal(
                 area,
             );
             frame.set_cursor_position((area.x + 1 + 10 + input.chars().count() as u16, area.y + 3));
+        }
+        Modal::Quit(n) => {
+            let area = frame
+                .area()
+                .centered(Constraint::Percentage(50), Constraint::Length(5));
+            frame.render_widget(Clear, area);
+            let text = vec![
+                Line::from(format!(
+                    "{n} port forward{} running.",
+                    if *n == 1 { "" } else { "s" }
+                )),
+                Line::from("Quitting stops them."),
+            ];
+            frame.render_widget(
+                Paragraph::new(text).centered().block(
+                    Block::bordered()
+                        .border_style(Style::new().fg(Color::Yellow))
+                        .title(" Quit? (y/n) "),
+                ),
+                area,
+            );
         }
         Modal::Restart { key, kind, yes } => {
             let area = frame
@@ -2910,6 +2926,16 @@ fn run_app(
     let mut dashboard: Option<dashboard::Dashboard> = None; // the start screen
     let mut helm: Option<helm::HelmView> = None; // Helm release list
     let mut forwards: Vec<port_forward::Forward> = Vec::new(); // live port forwards
+    // Leave the app, but ask first while port forwards are running: quitting stops them.
+    macro_rules! quit {
+        () => {{
+            if forwards.is_empty() || matches!(modal, Some(Modal::Quit(_))) {
+                return Ok(Exit::Quit);
+            }
+            modal = Some(Modal::Quit(forwards.len()));
+            continue;
+        }};
+    }
     let mut pf_pane: Option<TableState> = None; // `:pf`, over whatever is below
     let mut tree: Option<tree_view::TreeView> = None; // resource tree over whatever list is below
     let mut parked: Vec<generic_view::GenericView> = Vec::new(); // the lists we came down from, nearest last
@@ -3244,6 +3270,9 @@ fn run_app(
         };
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            quit!(); // from anywhere, popups included
+        }
         if let Some(m) = modal.take() {
             // take() empties `modal`; we put a popup back only if it stays open.
             modal = match m {
@@ -3355,6 +3384,11 @@ fn run_app(
                         }),
                     }
                 }
+                Modal::Quit(n) => match key.code {
+                    KeyCode::Char('y') => return Ok(Exit::Quit),
+                    KeyCode::Char('n') | KeyCode::Esc | KeyCode::Enter => None,
+                    _ => Some(Modal::Quit(n)),
+                },
                 Modal::Restart {
                     key: k,
                     kind: kd,
@@ -3821,8 +3855,7 @@ fn run_app(
                         sel: 0,
                     })
                 }
-                KeyCode::Esc => pf_pane = None,
-                KeyCode::Char('q') => return Ok(Exit::Quit),
+                KeyCode::Esc | KeyCode::Char('q') => pf_pane = None,
                 _ => {}
             }
             continue;
@@ -3849,7 +3882,6 @@ fn run_app(
         if let Some(t) = &mut tree {
             match t.handle_key(key) {
                 Some(tree_view::Act::Close) => tree = None,
-                Some(tree_view::Act::Quit) => return Ok(Exit::Quit),
                 Some(tree_view::Act::Command) => {
                     modal = Some(Modal::Command {
                         query: String::new(),
@@ -3866,7 +3898,6 @@ fn run_app(
                     helm = None;
                     dashboard = Some(dashboard::Dashboard::open(rt, client));
                 }
-                Some(helm::Act::Quit) => return Ok(Exit::Quit),
                 Some(helm::Act::Command) => {
                     modal = Some(Modal::Command {
                         query: String::new(),
@@ -3889,7 +3920,7 @@ fn run_app(
         }
         if let Some(d) = &mut dashboard {
             match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(Exit::Quit),
+                KeyCode::Char('q') | KeyCode::Esc => quit!(),
                 KeyCode::Char('j') | KeyCode::Down => d.step(1),
                 KeyCode::Char('k') | KeyCode::Up => d.step(-1),
                 KeyCode::Char(':') => {
@@ -3934,7 +3965,6 @@ fn run_app(
                         None => message = "this cluster does not serve that resource type (or discovery is still loading)".into(),
                     }
                 }
-                Some(generic_view::Action::Quit) => return Ok(Exit::Quit),
                 Some(generic_view::Action::PortForward(key)) => {
                     if let Some(o) = generic.as_ref().and_then(|g| find_in(g.store(), &key)) {
                         let target = port_forward::Target {
@@ -4187,7 +4217,8 @@ fn run_app(
                         _ => {}
                     }
                 }
-                KeyCode::Char('q') => return Ok(Exit::Quit),
+                KeyCode::Char('q') if in_pods => go_back = true,
+                KeyCode::Char('q') => quit!(),
                 KeyCode::Esc if list.query.is_empty() => {
                     if in_pods {
                         go_back = true;
