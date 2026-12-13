@@ -83,7 +83,11 @@ impl Default for State {
 }
 
 pub fn default_path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".config/kolombo/state"))
+    let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+    };
+    Some(base.join("kolombo/state"))
 }
 
 impl State {
@@ -119,14 +123,27 @@ impl State {
 
     /// Writes a temp file and renames it over the real one, so a crash can't leave half a file.
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
         }
         let tmp = path.with_extension("tmp");
-        fs::write(
-            &tmp,
-            serde_yaml_ng::to_string(self).map_err(io::Error::other)?,
+        let _ = fs::remove_file(&tmp); // never write through a leftover file or symlink
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        io::Write::write_all(
+            &mut file,
+            serde_yaml_ng::to_string(self)
+                .map_err(io::Error::other)?
+                .as_bytes(),
         )?;
+        drop(file);
         fs::rename(tmp, path)
     }
 }

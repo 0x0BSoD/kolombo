@@ -12,6 +12,7 @@ use ratatui::{
     widgets::{Block, Paragraph},
 };
 use std::{
+    collections::VecDeque,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -44,7 +45,7 @@ struct LogLine {
 
 #[derive(Default)]
 struct Buf {
-    lines: Vec<LogLine>, // sorted by ts
+    lines: VecDeque<LogLine>, // sorted by ts
 }
 
 /// `2026-11-23T10:15:30.123456789Z message` -> timestamp + message. Lines without a timestamp
@@ -76,7 +77,7 @@ fn note_or_plain(container: usize, text: &str, note: bool) -> LogLine {
 
 fn push(shared: &Mutex<Buf>, line: LogLine) {
     let mut b = shared.lock().unwrap();
-    let at = if b.lines.last().is_none_or(|l| l.ts <= line.ts) {
+    let at = if b.lines.back().is_none_or(|l| l.ts <= line.ts) {
         b.lines.len()
     } else {
         b.lines.partition_point(|l| l.ts <= line.ts)

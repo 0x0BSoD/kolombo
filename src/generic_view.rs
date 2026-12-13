@@ -231,9 +231,12 @@ impl GenericView {
         let writer = reflector::store::Writer::<DynamicObject>::new(resource.clone());
         let store = writer.as_reader();
         let error: Arc<Mutex<String>> = Arc::default();
-        let stream = reflector(writer, watcher(api, watcher::Config::default()))
-            .default_backoff()
-            .applied_objects();
+        let stream = reflector(
+            writer,
+            watcher(api, watcher::Config::default()).modify(|o| o.metadata.managed_fields = None),
+        )
+        .default_backoff()
+        .applied_objects();
         let err = error.clone();
         let task = rt.spawn(stream.for_each(move |item| {
             // Keep the newest watch error (RBAC, type without watch support) for the status line.
@@ -259,7 +262,8 @@ impl GenericView {
             let (store, writer) = reflector::store::<Pod>();
             let stream = reflector(
                 writer,
-                watcher(Api::<Pod>::all(client.clone()), watcher::Config::default()),
+                watcher(Api::<Pod>::all(client.clone()), watcher::Config::default())
+                    .modify(|o| o.metadata.managed_fields = None),
             )
             .default_backoff()
             .applied_objects();

@@ -28,6 +28,9 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
 - **Port forwarding** (`Ctrl+f` on a pod or Service): listens on `127.0.0.1` only. Forwarded rows are
   marked `⇄` after the name; `:pf` lists the forwards and `Ctrl+d` stops one. A Service forward goes to
   one of its ready pods. Forwards end when you quit or switch context.
+  Trust model: the listener has no authentication, so any local user or process (and a web page, via
+  DNS rebinding, when the target speaks HTTP) can reach the forwarded port. Do not forward admin
+  endpoints on a shared host.
 - **Jobs and CronJobs** (batch/v1): `Enter` on a CronJob lists its Jobs, on a Job its pods.
 - **Nodes** with gauges for CPU, memory and pod count, roles, version, IP and OS image.
   `Enter` shows the pods running on that node.

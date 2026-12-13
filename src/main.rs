@@ -1499,9 +1499,13 @@ fn open_pods(
             config = config.labels(labels);
         }
     }
-    let stream = reflector(writer, watcher(api.clone(), config))
-        .default_backoff()
-        .applied_objects();
+    // managedFields is 30-50% of an object and never shown (kubectl hides it too): drop it before caching.
+    let stream = reflector(
+        writer,
+        watcher(api.clone(), config).modify(|o| o.metadata.managed_fields = None),
+    )
+    .default_backoff()
+    .applied_objects();
     let task = rt.spawn(stream.for_each(|_| async {}));
     // Second informer: only events about pods (server-side field selector).
     let (events, event_writer) = reflector::store();
@@ -2431,8 +2435,28 @@ fn edit_obj<K: Kind>(
     let mut copy = obj.clone();
     copy.meta_mut().managed_fields = None; // noise, kubectl hides it too
     let before = serde_yaml_ng::to_string(&copy)?;
-    let path = std::env::temp_dir().join(format!("kolombo-{name}.yaml"));
-    std::fs::write(&path, &before)?;
+    // Secrets may be edited, so the file must be private and must never follow a planted symlink:
+    // mode 0600 and O_EXCL, under a name nobody can predict.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let path = std::env::temp_dir().join(format!(
+        "kolombo-{}-{nonce}-{name}.yaml",
+        std::process::id()
+    ));
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        if let Err(e) = file.write_all(before.as_bytes()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e.into());
+        }
+    }
 
     let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
     let mut parts = editor.split_whitespace(); // EDITOR may carry args, e.g. "code -w"
@@ -2440,7 +2464,13 @@ fn edit_obj<K: Kind>(
     ratatui::restore(); // give the terminal back to the editor
     let status = Command::new(prog).args(parts).arg(&path).status();
     *terminal = ratatui::init(); // and take it again
-    let status = status?;
+    let status = match status {
+        Ok(status) => status,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(e.into());
+        }
+    };
     let after = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
     if !status.success() {
