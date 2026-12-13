@@ -121,7 +121,6 @@ fn status_color(s: &str) -> Color {
 
 pub enum Act {
     Close,
-    Quit,
     Command,
     Tree(Source),
     Values(String, Value), // release name, the user-supplied values as JSON
@@ -191,8 +190,7 @@ impl HelmView {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Act> {
         match key.code {
-            KeyCode::Esc => return Some(Act::Close),
-            KeyCode::Char('q') => return Some(Act::Quit),
+            KeyCode::Esc | KeyCode::Char('q') => return Some(Act::Close),
             KeyCode::Char(':') => return Some(Act::Command),
             KeyCode::Char('j') | KeyCode::Down => self.step(1),
             KeyCode::Char('k') | KeyCode::Up => self.step(-1),

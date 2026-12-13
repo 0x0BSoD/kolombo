@@ -36,7 +36,6 @@ use tokio::task::JoinHandle;
 /// What the main loop must do after a key.
 pub enum Action {
     Close,
-    Quit,
     Pods {
         scope: Option<String>,
         filter: PodFilter,
@@ -604,9 +603,10 @@ impl GenericView {
             KeyCode::Char('e') => return selected.map(Action::Edit),
             KeyCode::Char('s') if self.scalable() => return selected.map(Action::Scale),
             KeyCode::Char('R') if self.restartable() => return selected.map(Action::Restart),
-            KeyCode::Char('q') => return Some(Action::Quit),
-            KeyCode::Esc if self.list.query.is_empty() => return Some(Action::Close),
-            KeyCode::Esc => self.list.query.clear(),
+            KeyCode::Esc | KeyCode::Char('q') if self.list.query.is_empty() => {
+                return Some(Action::Close);
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.list.query.clear(),
             KeyCode::Char('j') | KeyCode::Down => self.list.table.select_next(),
             KeyCode::Char('k') | KeyCode::Up => self.list.table.select_previous(),
             _ => {}

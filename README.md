@@ -89,7 +89,8 @@ Press `?` in any view for the keys of that view. The main ones:
 | `l` | Logs of the pod (in a container view: that container) |
 | `c` `u` `C` | Node: cordon, uncordon, drain (Shift+c opens the options) |
 | `Esc` | Back (namespace list → dashboard, dashboard: quit) |
-| `q` | Quit |
+| `q` | Back one level, like `Esc`; on the dashboard and the namespace list it quits |
+| `Ctrl+c` | Quit from anywhere. Asks first while port forwards are running |
 
 Log view: `1` `2` `3` show the last 1, 5 or 15 minutes, `0` shows everything (up to 20000 lines),
 `s` toggles autoscroll, `w` toggles wrapping, `f` toggles fullscreen without timestamps or
