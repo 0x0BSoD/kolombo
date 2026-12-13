@@ -645,14 +645,38 @@ pub(crate) fn tidy_error(text: &str) -> String {
     format!("{}{msg}{extra}", &text[..at])
 }
 
+/// Words that mark a status text as a failure.
+const FAILURE_WORDS: [&str; 14] = [
+    "error",
+    "failed",
+    "cannot",
+    "denied",
+    "forbidden",
+    "timed out",
+    "timeout",
+    "refused",
+    "not found",
+    "unauthorized",
+    "conflict",
+    "invalid",
+    "unreachable",
+    "not saved",
+];
+
+fn is_failure(text: &str) -> bool {
+    let low = text.to_lowercase();
+    FAILURE_WORDS.iter().any(|w| low.contains(w))
+}
+
+/// How long a message stays on the bottom line.
+fn notice_ttl(text: &str) -> Duration {
+    Duration::from_secs(if is_failure(text) { 12 } else { 5 })
+}
+
 /// Bottom-line text of a list: red when it reports a failure, plain otherwise.
 fn status_line(status: &str) -> Line<'static> {
     let status = tidy_error(status);
-    let low = status.to_lowercase();
-    let bad = ["error", "failed", "cannot", "denied", "forbidden"]
-        .iter()
-        .any(|w| low.contains(w));
-    let style = if bad {
+    let style = if is_failure(&status) {
         Style::new().fg(Color::Red)
     } else {
         Style::new()
@@ -2868,7 +2892,9 @@ fn run_app(
         .unwrap_or_default();
     let mut yaml: Option<YamlView> = None; // read-only YAML pane, when open
     let mut clipboard: Option<arboard::Clipboard> = None; // created on first copy, kept alive
-    let mut message = notice; // result of the last action, cleared on next key
+    let mut message = notice; // result of the last action; expires after a few seconds, see `notice_ttl`
+    let mut message_seen = String::new(); // to notice when `message` changed
+    let mut message_at = Instant::now(); // when it appeared
 
     let mut saved = state.clone(); // what the file holds right now
     // Reopen where the last run stopped.
@@ -2918,7 +2944,18 @@ fn run_app(
         }
         // Busy status wins over the last message; tick moves every 120ms.
         let tick = (started.elapsed().as_millis() / 120) as usize;
-        let status = activity.status(tick).unwrap_or_else(|| message.clone());
+        let busy = activity.status(tick);
+        let animating = busy.is_some();
+        // A message lives for a few seconds, errors longer; the clock stands still while a busy
+        // status hides it, so it is not gone before it was ever shown.
+        if busy.is_some() || message != message_seen {
+            message_seen.clone_from(&message);
+            message_at = Instant::now();
+        } else if !message.is_empty() && message_at.elapsed() > notice_ttl(&message) {
+            message.clear();
+            message_seen.clear();
+        }
+        let status = busy.unwrap_or_else(|| tidy_error(&message));
         let in_pods = pods.is_some();
 
         // Mirror what is on screen into `state`; write the file only when something changed.
@@ -3170,7 +3207,8 @@ fn run_app(
         })?;
 
         // Wait up to 250ms for a key; on timeout loop again so the UI redraws with fresh data.
-        let wait = 80; // fast enough for the loading wheel too
+        // 80ms keeps the loading wheel smooth; idle, 250ms is plenty for new data and costs a third of the redraws.
+        let wait = if animating { 80 } else { 250 };
         if !event::poll(Duration::from_millis(wait))? {
             continue;
         }
@@ -3178,7 +3216,6 @@ fn run_app(
             continue;
         };
 
-        message.clear();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if let Some(m) = modal.take() {
             // take() empties `modal`; we put a popup back only if it stays open.
@@ -4754,5 +4791,20 @@ mod tests {
             "truncated body"
         );
         assert_eq!(t("line1\nline2"), "line1\nline2");
+    }
+
+    #[test]
+    fn failures_are_recognised_beyond_the_first_five_words() {
+        for bad in [
+            "request timed out",
+            "connection refused",
+            "pods not found",
+            "Unauthorized",
+            "state not saved: x",
+        ] {
+            assert!(super::is_failure(bad), "{bad}");
+            assert!(super::notice_ttl(bad) > super::notice_ttl("copied"));
+        }
+        assert!(!super::is_failure("no changes"));
     }
 }
