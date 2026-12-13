@@ -61,6 +61,14 @@ impl Drop for Forward {
     }
 }
 
+/// How many forwards are running, and whether any of them reports an error.
+pub fn summary(forwards: &[Forward]) -> (usize, bool) {
+    let failing = forwards
+        .iter()
+        .any(|f| !f.status.lock().unwrap().error.is_empty());
+    (forwards.len(), failing)
+}
+
 impl Forward {
     pub fn describe(&self) -> String {
         let t = &self.target;

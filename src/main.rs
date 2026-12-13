@@ -2869,7 +2869,16 @@ fn render_list(
         None => None,
     };
     let mut block = Block::bordered()
-        .title(format!(" {}/{} ", visible.len(), total))
+        .title(format!(
+            " {}/{}{} ",
+            visible.len(),
+            total,
+            if list.query.is_empty() {
+                String::new()
+            } else {
+                format!(" · /{}", list.query)
+            }
+        ))
         .title_bottom(status_line(status));
     if let Some(tag) = metrics_tag {
         block = block.title(Line::from(tag).right_aligned());
@@ -2900,6 +2909,38 @@ fn render_list(
                 },
             );
         }
+    }
+}
+
+/// One line under every screen: the keys of this pane, and the port forwards that are running.
+fn render_footer(frame: &mut Frame, area: Rect, hints: Hints, forwards: &[port_forward::Forward]) {
+    let dim = Style::new().fg(crate::theme::DIM);
+    let (count, failing) = port_forward::summary(forwards);
+    let badge = (count > 0).then(|| {
+        let color = if failing { Color::Red } else { Color::Cyan };
+        Span::styled(format!(" ⇄ {count} "), Style::new().fg(color))
+    });
+    let badge_width = badge.as_ref().map_or(0, |b| b.width());
+    let room = usize::from(area.width).saturating_sub(badge_width + 1);
+    // as many hints as fit, then "? help" for the rest
+    let mut spans = vec![Span::styled(" ", dim)];
+    let mut used = 1;
+    for (key, what) in hints.iter().chain(&[("?", "help")]) {
+        let part = format!("{key} {what}  ");
+        let width = part.chars().count();
+        if used + width > room {
+            break;
+        }
+        used += width;
+        spans.push(Span::styled(
+            format!("{key} "),
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!("{what}  "), dim));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    if let Some(b) = badge {
+        frame.render_widget(Paragraph::new(Line::from(b)).right_aligned(), area);
     }
 }
 
@@ -3251,9 +3292,12 @@ fn run_app(
                 render_too_small(frame, frame.area());
                 return;
             }
-            let [head, body] =
-                Layout::vertical([Constraint::Length(HEADER_HEIGHT), Constraint::Fill(1)])
-                    .areas(frame.area());
+            let [head, body, foot] = Layout::vertical([
+                Constraint::Length(HEADER_HEIGHT),
+                Constraint::Fill(1),
+                Constraint::Length(1),
+            ])
+            .areas(frame.area());
             if logs.as_ref().is_some_and(|l| l.is_full()) {
                 // Bare text over the whole screen, so a terminal selection copies only log text.
                 if let Some(l) = &mut logs {
@@ -3262,6 +3306,7 @@ fn run_app(
                 return;
             }
             render_header(frame, head, info, &crumbs);
+            render_footer(frame, foot, hints, &forwards);
             if let Some(table) = &mut pf_pane {
                 port_forward::render(frame, body, &forwards, table, &status);
             } else if let Some(v) = &mut yaml {
