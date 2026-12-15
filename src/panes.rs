@@ -49,6 +49,12 @@ pub enum Pane {
     Application,
     ApplicationSet,
     AppProject,
+    // autoscaling, policy, apiextensions and RBAC (see ops_panes.rs)
+    Hpa,
+    Pdb,
+    Crd,
+    Role,    // Role and ClusterRole
+    Binding, // RoleBinding and ClusterRoleBinding
 }
 
 impl Pane {
@@ -89,8 +95,15 @@ impl Pane {
         )
     }
 
+    fn is_ops(self) -> bool {
+        matches!(
+            self,
+            Pane::Hpa | Pane::Pdb | Pane::Crd | Pane::Role | Pane::Binding
+        )
+    }
+
     fn is_core(self) -> bool {
-        !self.is_apps() && !self.is_net() && !self.is_batch() && !self.is_argo()
+        !self.is_apps() && !self.is_net() && !self.is_batch() && !self.is_argo() && !self.is_ops()
     }
 }
 
@@ -114,7 +127,9 @@ pub fn kind_of(info: &ResourceInfo) -> Option<Pane> {
         ("", "resourcequotas") => Some(Pane::ResourceQuota),
         ("", "limitranges") => Some(Pane::LimitRange),
         ("", "replicationcontrollers") => Some(Pane::ReplicationController),
-        _ => crate::net_panes::kind_of(info).or_else(|| crate::argo_panes::kind_of(info)),
+        _ => crate::net_panes::kind_of(info)
+            .or_else(|| crate::argo_panes::kind_of(info))
+            .or_else(|| crate::ops_panes::kind_of(info)),
     }
 }
 
@@ -128,6 +143,9 @@ pub fn columns(w: Pane) -> Vec<(&'static str, Constraint)> {
     }
     if w.is_argo() {
         return crate::argo_panes::columns(w);
+    }
+    if w.is_ops() {
+        return crate::ops_panes::columns(w);
     }
     if w.is_core() {
         return crate::core_panes::columns(w);
@@ -313,6 +331,9 @@ pub fn status(w: Pane, o: &DynamicObject) -> String {
     if w.is_argo() {
         return crate::argo_panes::status(w, o);
     }
+    if w.is_ops() {
+        return crate::ops_panes::status(w, o);
+    }
     if w.is_core() {
         return crate::core_panes::status(w, o);
     }
@@ -376,6 +397,9 @@ pub fn cells(w: Pane, o: &DynamicObject) -> Vec<(String, Color)> {
     }
     if w.is_argo() {
         return crate::argo_panes::cells(w, o);
+    }
+    if w.is_ops() {
+        return crate::ops_panes::cells(w, o);
     }
     if w.is_core() {
         return crate::core_panes::cells(w, o);
@@ -471,6 +495,9 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
     }
     if w.is_argo() {
         return crate::argo_panes::info_rows(w, o);
+    }
+    if w.is_ops() {
+        return crate::ops_panes::info_rows(w, o);
     }
     if w.is_core() {
         return crate::core_panes::info_rows(w, o);
