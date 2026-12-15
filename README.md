@@ -31,6 +31,10 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   Trust model: the listener has no authentication, so any local user or process (and a web page, via
   DNS rebinding, when the target speaks HTTP) can reach the forwarded port. Do not forward admin
   endpoints on a shared host.
+- **Autoscaling, disruption budgets, CRDs and RBAC**: HorizontalPodAutoscalers (target, replicas, metrics
+  as current/target), PodDisruptionBudgets (allowed disruptions; `Blocking` when zero allowed would stall
+  a drain), CustomResourceDefinitions (`Enter` opens the objects of that type), Roles and ClusterRoles
+  (rule summary, wildcards in yellow) and their bindings (`Enter` opens the role).
 - **Jobs and CronJobs** (batch/v1): `Enter` on a CronJob lists its Jobs, on a Job its pods.
 - **Nodes** with gauges for CPU, memory and pod count, roles, version, IP and OS image.
   `Enter` shows the pods running on that node.

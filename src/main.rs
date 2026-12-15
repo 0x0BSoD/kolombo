@@ -10,6 +10,7 @@ mod images;
 mod log_view;
 mod net_panes;
 mod nodes;
+mod ops_panes;
 mod panes;
 mod port_forward;
 mod resources;
