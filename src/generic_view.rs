@@ -45,13 +45,13 @@ pub enum Action {
         targets: Vec<net_panes::Target>,
         path: Vec<String>,
     }, // Enter on a Gateway, route...: the next list down
-    Cordon(String),
-    Uncordon(String),
+    Cordon(Vec<String>),
+    Uncordon(Vec<String>),
     Drain(String), // opens the drain options popup
     Command,       // open the `:` picker
     PickNamespace, // open the namespace picker
     Copy(String),
-    Delete(String),      // list key
+    Delete(Vec<String>), // list keys
     PortForward(String), // list key of a Service: opens the ports popup
     Edit(String),
     Scale(String),   // list key: ask for a replica count
@@ -412,6 +412,7 @@ impl GenericView {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, status: &str) {
         let items = self.items();
+        self.list.prune(&items);
         let error = self.error.lock().unwrap().clone();
         let status = if error.is_empty() {
             status.to_string()
@@ -489,6 +490,14 @@ impl GenericView {
             .map(|n| n.name.clone())
     }
 
+    /// Bulk targets: the marked rows on screen, else the highlighted one.
+    fn targets(&self, selected: Option<String>) -> Vec<String> {
+        let items = self.items();
+        let matcher = SkimMatcherV2::default();
+        let visible = visible_items(&items, &self.list, &matcher);
+        self.list.targets(selected, &visible)
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if let Some(y) = &mut self.yaml {
@@ -502,7 +511,7 @@ impl GenericView {
         let node = nodes::is_nodes(&self.info);
         if let Some(k) = self.viewing.clone() {
             match key.code {
-                KeyCode::Char('d') if ctrl => return Some(Action::Delete(k)),
+                KeyCode::Char('d') if ctrl => return Some(Action::Delete(vec![k])),
                 KeyCode::Char('e') => return Some(Action::Edit(k)),
                 KeyCode::Char('s') if self.scalable() => return Some(Action::Scale(k)),
                 KeyCode::Char('R') if self.restartable() => return Some(Action::Restart(k)),
@@ -520,8 +529,8 @@ impl GenericView {
                 KeyCode::Char('n') if ctrl && self.can_pick_namespace() => {
                     return Some(Action::PickNamespace);
                 }
-                KeyCode::Char('c') if node => return Some(Action::Cordon(k)),
-                KeyCode::Char('u') if node => return Some(Action::Uncordon(k)),
+                KeyCode::Char('c') if node => return Some(Action::Cordon(vec![k])),
+                KeyCode::Char('u') if node => return Some(Action::Uncordon(vec![k])),
                 KeyCode::Char('C') if node => return Some(Action::Drain(k)),
                 KeyCode::Char(':') => return Some(Action::Command),
                 KeyCode::Esc | KeyCode::Char('q' | 'd') => self.viewing = None,
@@ -550,7 +559,26 @@ impl GenericView {
         }
         let selected = self.selected();
         match key.code {
-            KeyCode::Char('d') if ctrl => return selected.map(Action::Delete),
+            KeyCode::Char('d') if ctrl => {
+                let keys = self.targets(selected);
+                return (!keys.is_empty()).then_some(Action::Delete(keys));
+            }
+            KeyCode::Char(' ') => {
+                if let Some(k) = &selected {
+                    self.list.toggle(k);
+                    self.list.table.select_next();
+                }
+            }
+            KeyCode::Char('a') if ctrl => {
+                let items = self.items();
+                let matcher = SkimMatcherV2::default();
+                let keys: Vec<String> = visible_items(&items, &self.list, &matcher)
+                    .iter()
+                    .map(|i| i.name.clone())
+                    .collect();
+                self.list.marked.extend(keys);
+            }
+            KeyCode::Esc if !self.list.marked.is_empty() => self.list.marked.clear(),
             KeyCode::Char('f') if ctrl && self.is_service() => {
                 return selected.map(Action::PortForward);
             }
@@ -591,8 +619,14 @@ impl GenericView {
             KeyCode::Char('r') if panes::kind_of(&self.info).is_some_and(net_panes::has_routes) => {
                 return selected.and_then(|k| self.hop(&k, true));
             }
-            KeyCode::Char('c') if node => return selected.map(Action::Cordon),
-            KeyCode::Char('u') if node => return selected.map(Action::Uncordon),
+            KeyCode::Char('c') if node => {
+                let keys = self.targets(selected);
+                return (!keys.is_empty()).then_some(Action::Cordon(keys));
+            }
+            KeyCode::Char('u') if node => {
+                let keys = self.targets(selected);
+                return (!keys.is_empty()).then_some(Action::Uncordon(keys));
+            }
             KeyCode::Char('C') if node => return selected.map(Action::Drain),
             KeyCode::Char('d') | KeyCode::Enter => self.viewing = selected,
             KeyCode::Char('y') => {
