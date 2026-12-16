@@ -1,5 +1,6 @@
 mod argo_panes;
 mod batch_panes;
+mod capi_panes;
 mod container_view;
 mod core_panes;
 mod dashboard;
@@ -44,7 +45,7 @@ use ratatui::{
     widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState},
 };
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::Debug,
     hash::{DefaultHasher, Hash, Hasher},
     process::Command,
@@ -422,9 +423,10 @@ fn status_color(s: &str) -> Color {
     match s {
         "Running" | "Active" | "Succeeded" | "Completed" | "Ready" | "Available" | "Healthy"
         | "Synced" | "Bound" | "Established" | "OK" | "Normal" | "Programmed" | "Accepted"
-        | "Complete" => Color::Green,
+        | "Complete" | "Provisioned" => Color::Green,
         "Pending" | "Terminating" | "ContainerCreating" | "PodInitializing" | "Updating"
-        | "Paused" | "Released" | "Degraded" | "AtLimit" | "Warning" | "Suspended" => Color::Yellow,
+        | "Paused" | "Provisioning" | "ScalingUp" | "ScalingDown" | "Deleting" | "Released"
+        | "Degraded" | "AtLimit" | "Warning" | "Suspended" => Color::Yellow,
         "ScaledToZero" | "NoNodes" => crate::theme::DIM,
         _ if s.starts_with("Init:") || s.contains("SchedulingDisabled") => Color::Yellow,
         _ => Color::Red,
@@ -865,6 +867,7 @@ const SERVICE_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -879,6 +882,7 @@ const SERVICE_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -899,6 +903,7 @@ const LIST_HINTS: Hints = &[
     ("e", "edit"),
     ("y", "yaml"),
     ("^n", "new"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -914,6 +919,7 @@ const POD_HINTS: Hints = &[
     ("d", "describe"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -962,6 +968,7 @@ const NODE_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -987,6 +994,7 @@ const WORKLOAD_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -999,6 +1007,7 @@ const GENERIC_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -1019,6 +1028,7 @@ const WORKLOAD_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -1035,6 +1045,7 @@ const SCALE_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -1049,6 +1060,7 @@ const SCALE_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -1063,6 +1075,7 @@ const HOP_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -1075,6 +1088,7 @@ const HOP_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -1089,6 +1103,7 @@ const ROUTES_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -1102,6 +1117,7 @@ const ROUTES_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -1113,6 +1129,7 @@ const GENERIC_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
@@ -1456,6 +1473,7 @@ struct ListView {
     query: String,
     sort_col: Column,
     ascending: bool,
+    marked: HashSet<String>, // list keys picked with Space; bulk actions apply to these
 }
 
 impl ListView {
@@ -1465,7 +1483,38 @@ impl ListView {
             query: String::new(),
             sort_col: sort.column,
             ascending: sort.ascending,
+            marked: HashSet::new(),
         }
+    }
+
+    /// Space: mark the key, or unmark it when it already is.
+    fn toggle(&mut self, key: &str) {
+        if !self.marked.remove(key) {
+            self.marked.insert(key.to_string());
+        }
+    }
+
+    /// Drop marks of objects that are gone from the list.
+    fn prune(&mut self, items: &[Item]) {
+        if !self.marked.is_empty() {
+            let present: HashSet<&str> = items.iter().map(|i| i.name.as_str()).collect();
+            self.marked.retain(|k| present.contains(k.as_str()));
+        }
+    }
+
+    /// What a bulk action applies to: the marked keys that are on screen (sorted), else the
+    /// highlighted one. Marks hidden by the search filter are never acted on unseen.
+    fn targets(&self, highlighted: Option<String>, visible: &[&Item]) -> Vec<String> {
+        if self.marked.is_empty() {
+            return highlighted.into_iter().collect();
+        }
+        let mut keys: Vec<String> = visible
+            .iter()
+            .filter(|i| self.marked.contains(&i.name))
+            .map(|i| i.name.clone())
+            .collect();
+        keys.sort();
+        keys
     }
 }
 
@@ -1894,7 +1943,7 @@ async fn patch_message(
 enum Modal {
     Quit(usize), // live port forwards that quitting would stop
     Delete {
-        name: String,
+        names: Vec<String>, // list keys
         kind: String,
         yes: bool,
     }, // `yes` = which button is focused
@@ -1998,7 +2047,7 @@ fn render_modal(
 ) {
     match modal {
         Modal::PortForward(dialog) => dialog.render(frame),
-        Modal::Delete { name, kind, yes } => {
+        Modal::Delete { names, kind, yes } => {
             let area = frame
                 .area()
                 .centered(Constraint::Percentage(50), Constraint::Length(5));
@@ -2012,7 +2061,10 @@ fn render_modal(
                 Span::styled(format!(" {label} "), style)
             };
             let text = vec![
-                Line::from(format!("Delete {kind} \"{name}\"?")),
+                Line::from(match names.as_slice() {
+                    [name] => format!("Delete {kind} \"{name}\"?"),
+                    _ => format!("Delete {} {kind}?", names.len()),
+                }),
                 Line::raw(""),
                 Line::from(vec![
                     button("Yes", *yes),
@@ -2715,15 +2767,23 @@ fn render_list(
     let status_cell =
         |n: &Item| Cell::from(n.status.clone()).style(Style::new().fg(status_color(&n.status)));
 
-    let name_cell = |n: &Item| match n.forwarded {
-        true => Cell::from(Line::from(vec![
-            Span::raw(n.name.clone()),
-            Span::styled(
+    let marked = &list.marked;
+    let name_cell = |n: &Item| {
+        let mut spans = Vec::new();
+        if marked.contains(&n.name) {
+            spans.push(Span::styled(
+                "● ",
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::raw(n.name.clone()));
+        if n.forwarded {
+            spans.push(Span::styled(
                 " ⇄",
                 Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ),
-        ])),
-        false => Cell::from(n.name.clone()),
+            ));
+        }
+        Cell::from(Line::from(spans))
     };
 
     // (title, which sort column it is, width)
@@ -2881,6 +2941,15 @@ fn render_list(
             }
         ))
         .title_bottom(status_line(status));
+    if !list.marked.is_empty() {
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                format!(" {} selected ", list.marked.len()),
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ))
+            .right_aligned(),
+        );
+    }
     if let Some(tag) = metrics_tag {
         block = block.title(Line::from(tag).right_aligned());
     }
@@ -3192,6 +3261,7 @@ fn run_app(
             };
         }
         let list = lists.last_mut().unwrap();
+        list.prune(&items);
         let visible = visible_items(&items, list, &matcher);
         let selected = list
             .table
@@ -3370,30 +3440,39 @@ fn run_app(
         if let Some(m) = modal.take() {
             // take() empties `modal`; we put a popup back only if it stays open.
             modal = match m {
-                Modal::Delete { name, kind, yes } => match key.code {
+                Modal::Delete { names, kind, yes } => match key.code {
                     code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
-                        let label = format!("deleting {name}");
-                        let real = name.rsplit('/').next().unwrap_or(&name).to_string(); // key -> real name
-                        match &pods {
-                            _ if generic.is_some() => {
-                                let api = generic.as_ref().unwrap().api_for(&name);
-                                spawn_op(rt, &tx, &mut activity, label, async move {
-                                    delete_obj(&api, &real).await
-                                });
+                        for name in &names {
+                            let label = format!("deleting {name}");
+                            let real = name.rsplit('/').next().unwrap_or(name).to_string(); // key -> real name
+                            match &pods {
+                                _ if generic.is_some() => {
+                                    let api = generic.as_ref().unwrap().api_for(name);
+                                    spawn_op(rt, &tx, &mut activity, label, async move {
+                                        delete_obj(&api, &real).await
+                                    });
+                                }
+                                Some(p) => {
+                                    let api = p.api_for(name);
+                                    spawn_op(rt, &tx, &mut activity, label, async move {
+                                        delete_obj(&api, &real).await
+                                    });
+                                }
+                                None => {
+                                    let (api, name) = (api.clone(), name.clone());
+                                    spawn_op(rt, &tx, &mut activity, label, async move {
+                                        delete_obj(&api, &name).await
+                                    });
+                                }
                             }
-                            Some(p) => {
-                                let api = p.api_for(&name);
-                                let name = name.rsplit('/').next().unwrap_or(&name).to_string(); // key -> real name
-                                spawn_op(rt, &tx, &mut activity, label, async move {
-                                    delete_obj(&api, &name).await
-                                });
-                            }
-                            None => {
-                                let api = api.clone();
-                                spawn_op(rt, &tx, &mut activity, label, async move {
-                                    delete_obj(&api, &name).await
-                                });
-                            }
+                        }
+                        // the marks of what was just deleted are spent
+                        let marked = match generic.as_mut() {
+                            Some(g) => Some(&mut g.list.marked),
+                            None => lists.last_mut().map(|l| &mut l.marked),
+                        };
+                        if let Some(m) = marked {
+                            m.retain(|k| !names.contains(k));
                         }
                         viewing = None;
                         None
@@ -3401,12 +3480,12 @@ fn run_app(
                     KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => None,
                     KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l') => {
                         Some(Modal::Delete {
-                            name,
+                            names,
                             kind,
                             yes: !yes,
                         })
                     }
-                    _ => Some(Modal::Delete { name, kind, yes }),
+                    _ => Some(Modal::Delete { names, kind, yes }),
                 },
                 Modal::Scale {
                     key: k,
@@ -4103,17 +4182,21 @@ fn run_app(
                         sel: 0,
                     })
                 }
-                Some(generic_view::Action::Cordon(node)) => {
-                    let (client, label) = (client.clone(), format!("cordoning {node}"));
-                    spawn_op(rt, &tx, &mut activity, label, async move {
-                        drain::cordon_message(&client, &node, true).await
-                    });
+                Some(generic_view::Action::Cordon(nodes)) => {
+                    for node in nodes {
+                        let (client, label) = (client.clone(), format!("cordoning {node}"));
+                        spawn_op(rt, &tx, &mut activity, label, async move {
+                            drain::cordon_message(&client, &node, true).await
+                        });
+                    }
                 }
-                Some(generic_view::Action::Uncordon(node)) => {
-                    let (client, label) = (client.clone(), format!("uncordoning {node}"));
-                    spawn_op(rt, &tx, &mut activity, label, async move {
-                        drain::cordon_message(&client, &node, false).await
-                    });
+                Some(generic_view::Action::Uncordon(nodes)) => {
+                    for node in nodes {
+                        let (client, label) = (client.clone(), format!("uncordoning {node}"));
+                        spawn_op(rt, &tx, &mut activity, label, async move {
+                            drain::cordon_message(&client, &node, false).await
+                        });
+                    }
                 }
                 Some(generic_view::Action::Drain(node)) => {
                     modal = Some(Modal::Drain {
@@ -4179,9 +4262,9 @@ fn run_app(
                         yes: false,
                     })
                 }
-                Some(generic_view::Action::Delete(name)) => {
+                Some(generic_view::Action::Delete(names)) => {
                     modal = Some(Modal::Delete {
-                        name,
+                        names,
                         kind: kind.clone(),
                         yes: false,
                     })
@@ -4247,7 +4330,7 @@ fn run_app(
                 }
                 KeyCode::Char('d') if ctrl => {
                     modal = viewing.clone().map(|name| Modal::Delete {
-                        name,
+                        names: vec![name],
                         kind: kind.clone(),
                         yes: false,
                     });
@@ -4280,12 +4363,23 @@ fn run_app(
         } else {
             match key.code {
                 KeyCode::Char('d') if ctrl => {
-                    modal = selected.clone().map(|name| Modal::Delete {
-                        name,
+                    let names = list.targets(selected.clone(), &visible);
+                    modal = (!names.is_empty()).then(|| Modal::Delete {
+                        names,
                         kind: kind.clone(),
                         yes: false,
                     });
                 }
+                KeyCode::Char(' ') => {
+                    if let Some(k) = &selected {
+                        list.toggle(k);
+                        list.table.select_next();
+                    }
+                }
+                KeyCode::Char('a') if ctrl => {
+                    list.marked.extend(visible.iter().map(|i| i.name.clone()));
+                }
+                KeyCode::Esc if !list.marked.is_empty() => list.marked.clear(),
                 KeyCode::Char('n') if ctrl && !in_pods => modal = Some(Modal::New(String::new())),
                 KeyCode::Char('n') if ctrl => {
                     let current = pods.as_ref().and_then(|p| p.scope.clone());
@@ -4903,7 +4997,35 @@ mod tests {
             query: query.into(),
             sort_col,
             ascending,
+            marked: HashSet::new(),
         }
+    }
+
+    #[test]
+    fn marks_toggle_prune_and_pick_bulk_targets() {
+        let mut l = list(Column::Name, true, "");
+        let all = [
+            item("a", "Running", 1),
+            item("b", "Running", 1),
+            item("c", "Running", 1),
+        ];
+        let vis: Vec<&Item> = all.iter().collect();
+        // nothing marked: the highlighted row, or nothing at all
+        assert_eq!(l.targets(Some("a".into()), &vis), ["a"]);
+        assert!(l.targets(None, &vis).is_empty());
+        l.toggle("b");
+        l.toggle("a");
+        l.toggle("c");
+        l.toggle("c"); // second Space unmarks
+        assert_eq!(l.targets(Some("z".into()), &vis), ["a", "b"]); // marks win, sorted
+        // "a" is filtered out: it is not acted on unseen; all hidden = no-op
+        assert_eq!(l.targets(Some("z".into()), &vis[1..]), ["b"]);
+        assert!(l.targets(Some("z".into()), &vis[2..]).is_empty());
+        // "b" left the cluster
+        l.prune(&[item("a", "Running", 1), item("c", "Running", 1)]);
+        assert_eq!(l.targets(None, &vis), ["a"]);
+        l.marked.clear();
+        assert_eq!(l.targets(Some("z".into()), &vis), ["z"]);
     }
 
     #[test]

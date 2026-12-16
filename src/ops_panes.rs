@@ -26,7 +26,7 @@ pub fn kind_of(info: &ResourceInfo) -> Option<Pane> {
     }
 }
 
-fn arr(v: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn arr(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
 
@@ -35,7 +35,7 @@ fn strings(v: &Value) -> impl Iterator<Item = String> + '_ {
 }
 
 /// `a, b, c` without repeats, in first-seen order.
-fn unique(items: impl Iterator<Item = String>) -> Vec<String> {
+pub(crate) fn unique(items: impl Iterator<Item = String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for i in items {
         if !out.contains(&i) {
@@ -45,11 +45,11 @@ fn unique(items: impl Iterator<Item = String>) -> Vec<String> {
     out
 }
 
-fn condition<'a>(o: &'a DynamicObject, kind: &str) -> Option<&'a Value> {
+pub(crate) fn condition<'a>(o: &'a DynamicObject, kind: &str) -> Option<&'a Value> {
     arr(&o.data["status"]["conditions"]).find(|c| c["type"].as_str() == Some(kind))
 }
 
-fn conditions(o: &DynamicObject) -> Vec<Line<'static>> {
+pub(crate) fn conditions(o: &DynamicObject) -> Vec<Line<'static>> {
     let dim = Style::new().fg(crate::theme::DIM);
     lines(
         "Conditions",

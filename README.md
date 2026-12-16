@@ -35,6 +35,10 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   as current/target), PodDisruptionBudgets (allowed disruptions; `Blocking` when zero allowed would stall
   a drain), CustomResourceDefinitions (`Enter` opens the objects of that type), Roles and ClusterRoles
   (rule summary, wildcards in yellow) and their bindings (`Enter` opens the role).
+- **Cluster API** (cluster.x-k8s.io): Clusters, Machines, MachineSets, MachineDeployments, MachinePools,
+  MachineHealthChecks, ClusterClasses, KubeadmControlPlanes and KubeadmConfigs, listed from the CRDs the
+  cluster serves (any API version). `Enter` walks down: Cluster to its Machines, Machine to its Node,
+  MachineDeployment to its MachineSets, MachineSet to its Machines, ClusterClass to the Clusters built from it.
 - **Jobs and CronJobs** (batch/v1): `Enter` on a CronJob lists its Jobs, on a Job its pods.
 - **Nodes** with gauges for CPU, memory and pod count, roles, version, IP and OS image.
   `Enter` shows the pods running on that node.
@@ -86,6 +90,7 @@ Press `?` in any view for the keys of that view. The main ones:
 | `d` | Describe |
 | `y` | YAML |
 | `e` | Edit in `$EDITOR` |
+| `Space` | Mark the highlighted row and move down; `Ctrl+a` marks every visible row, `Esc` clears the marks. `Ctrl+d` then deletes the marked rows, `c`/`u` cordon or uncordon marked nodes |
 | `Ctrl+d` | Delete (asks first); in `:pf`: stop the forward |
 | `Ctrl+f` | Port forward a pod or Service |
 | `s` `R` | Deployment, StatefulSet, ReplicaSet, ReplicationController: scale; Deployment, StatefulSet, DaemonSet: rolling restart (asks first) |

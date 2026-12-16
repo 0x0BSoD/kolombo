@@ -209,6 +209,7 @@ pub fn has_hop(w: Pane) -> bool {
             | Pane::CronJob
     ) || crate::argo_panes::has_hop(w)
         || crate::ops_panes::has_hop(w)
+        || crate::capi_panes::has_hop(w)
 }
 
 /// What Enter opens for this object: the next level down the hierarchy.
@@ -218,6 +219,9 @@ pub fn enter(w: Pane, o: &DynamicObject) -> Option<Hop> {
     }
     if crate::ops_panes::has_hop(w) {
         return crate::ops_panes::enter(w, o);
+    }
+    if crate::capi_panes::has_hop(w) {
+        return crate::capi_panes::enter(w, o);
     }
     let (ns, name) = (o.namespace().unwrap_or_default(), o.name_any());
     Some(Hop::Open(match w {
