@@ -452,6 +452,52 @@ pub fn related(w: Pane, o: &DynamicObject) -> Option<Hop> {
     })
 }
 
+/// Annotation that keeps the `spec.syncPolicy.automated` block while auto-sync is paused.
+pub const PAUSED: &str = "kolombo.io/paused-automated";
+
+/// `r` / `H`: the annotation the application controller reads, then removes.
+pub fn refresh_patch(hard: bool) -> Value {
+    let mode = if hard { "hard" } else { "normal" };
+    k8s_openapi::serde_json::json!({"metadata": {"annotations": {"argocd.argoproj.io/refresh": mode}}})
+}
+
+/// `S`: what the Argo CD CLI does, an `operation` on the Application. The revision is left out, so
+/// the controller syncs to the target revision (right for multi-source apps too).
+pub fn sync_patch(app: &DynamicObject) -> Result<Value, &'static str> {
+    let running = app.data["status"]["operationState"]["phase"] == "Running";
+    if running || !app.data["operation"].is_null() {
+        return Err("a sync is already in progress");
+    }
+    Ok(k8s_openapi::serde_json::json!({"operation": {"initiatedBy": {"username": "kolombo"}, "sync": {}}}))
+}
+
+/// `p`: Argo CD has no pause, so drop `automated` and park it in an annotation; the next `p` puts it back.
+/// Returns the patch and the message for when it is done.
+pub fn pause_patch(app: &DynamicObject) -> Result<(Value, &'static str), &'static str> {
+    use k8s_openapi::serde_json::{Value as V, json};
+    let automated = &app.data["spec"]["syncPolicy"]["automated"];
+    if automated.is_object() {
+        return Ok((
+            json!({"metadata": {"annotations": {PAUSED: automated.to_string()}}, "spec": {"syncPolicy": {"automated": V::Null}}}),
+            "auto-sync paused",
+        ));
+    }
+    let saved = app
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(PAUSED))
+        .and_then(|a| k8s_openapi::serde_json::from_str::<V>(a).ok())
+        .filter(V::is_object);
+    match saved {
+        Some(a) => Ok((
+            json!({"metadata": {"annotations": {PAUSED: V::Null}}, "spec": {"syncPolicy": {"automated": a}}}),
+            "auto-sync resumed",
+        )),
+        None => Err("auto-sync is not enabled"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,5 +616,36 @@ mod tests {
             cell_text(Pane::ApplicationSet, &set),
             ["p", "git,list", "1", "a/b@HEAD"]
         );
+    }
+
+    #[test]
+    fn pause_parks_automated_and_resume_restores_it() {
+        let app = obj(
+            r#"{"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": "a"},
+            "spec": {"syncPolicy": {"automated": {"prune": true}}}}"#,
+        );
+        let (patch, _) = pause_patch(&app).unwrap();
+        assert!(patch["spec"]["syncPolicy"]["automated"].is_null());
+        let parked = patch["metadata"]["annotations"][PAUSED].as_str().unwrap();
+        assert_eq!(parked, r#"{"prune":true}"#);
+
+        let paused = obj(&format!(
+            r#"{{"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {{"name": "a", "annotations": {{"{PAUSED}": "{{\"prune\":true}}"}}}}, "spec": {{"syncPolicy": {{}}}}}}"#
+        ));
+        let (patch, _) = pause_patch(&paused).unwrap();
+        assert_eq!(patch["spec"]["syncPolicy"]["automated"]["prune"], true);
+        assert!(patch["metadata"]["annotations"][PAUSED].is_null());
+
+        let manual = obj(r#"{"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": "a"}, "spec": {}}"#);
+        assert!(pause_patch(&manual).is_err());
+    }
+
+    #[test]
+    fn sync_refuses_while_an_operation_runs() {
+        let idle = obj(r#"{"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": "a"}}"#);
+        assert!(sync_patch(&idle).unwrap()["operation"]["sync"].is_object());
+        let busy = obj(r#"{"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": "a"}, "status": {"operationState": {"phase": "Running"}}}"#);
+        assert!(sync_patch(&busy).is_err());
+        assert_eq!(refresh_patch(true)["metadata"]["annotations"]["argocd.argoproj.io/refresh"], "hard");
     }
 }

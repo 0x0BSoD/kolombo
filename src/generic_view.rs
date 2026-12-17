@@ -3,7 +3,7 @@
 
 use crate::resources::ResourceInfo;
 use crate::{
-    Details, GENERIC_DETAILS_HINTS, GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS,
+    ARGO_HINTS, ARGO_HINTS_NS, Details, GENERIC_DETAILS_HINTS, GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS,
     HOP_HINTS, HOP_HINTS_NS, Hints, Item, ListKind, ListView, MetricsState, NODE_DETAILS_HINTS,
     NODE_HINTS, PodFilter, ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS, SCALE_HINTS_NS,
     SERVICE_HINTS, SERVICE_HINTS_NS, WORKLOAD_HINTS, WORKLOAD_HINTS_NS, YAML_HINTS, created_secs,
@@ -56,10 +56,19 @@ pub enum Action {
     Edit(String),
     Scale(String),   // list key: ask for a replica count
     Restart(String), // list key: ask to roll the pods
+    Argo(String, ArgoOp), // list key: refresh, sync or pause an Argo CD Application
     Images {
         title: String,
         rows: Vec<(String, usize)>,
     }, // `i` on a node: images its pods run
+}
+
+#[derive(Clone, Copy)]
+pub enum ArgoOp {
+    Refresh,
+    HardRefresh,
+    Sync, // asks first
+    TogglePause,
 }
 
 /// Hides every object that is not a child of the one we drilled down from. Done on our side because
@@ -68,6 +77,15 @@ pub enum Action {
 pub struct Filter {
     pub crumbs: Vec<String>, // the path that led here
     pub keep: net_panes::Keep,
+}
+
+fn argo_op(c: char) -> ArgoOp {
+    match c {
+        'r' => ArgoOp::Refresh,
+        'H' => ArgoOp::HardRefresh,
+        'S' => ArgoOp::Sync,
+        _ => ArgoOp::TogglePause,
+    }
 }
 
 pub struct GenericView {
@@ -370,6 +388,10 @@ impl GenericView {
         panes::kind_of(&self.info) == Some(panes::Pane::Service)
     }
 
+    fn is_argo_app(&self) -> bool {
+        panes::kind_of(&self.info).is_some_and(panes::argo_app)
+    }
+
     fn restartable(&self) -> bool {
         panes::kind_of(&self.info).is_some_and(panes::restartable)
     }
@@ -389,6 +411,8 @@ impl GenericView {
             }
         } else if nodes::is_nodes(&self.info) {
             NODE_HINTS
+        } else if self.is_argo_app() {
+            if ns { ARGO_HINTS_NS } else { ARGO_HINTS }
         } else if self.scalable() || self.restartable() {
             if ns { SCALE_HINTS_NS } else { SCALE_HINTS }
         } else if self.is_service() {
@@ -515,6 +539,9 @@ impl GenericView {
                 KeyCode::Char('e') => return Some(Action::Edit(k)),
                 KeyCode::Char('s') if self.scalable() => return Some(Action::Scale(k)),
                 KeyCode::Char('R') if self.restartable() => return Some(Action::Restart(k)),
+                KeyCode::Char(c @ ('r' | 'H' | 'S' | 'p')) if self.is_argo_app() => {
+                    return Some(Action::Argo(k, argo_op(c)));
+                }
                 KeyCode::Char('y') => self.open_yaml(&k),
                 KeyCode::Char('i') if node => {
                     let on_node = |p: &&Arc<Pod>| {
@@ -637,6 +664,9 @@ impl GenericView {
             KeyCode::Char('e') => return selected.map(Action::Edit),
             KeyCode::Char('s') if self.scalable() => return selected.map(Action::Scale),
             KeyCode::Char('R') if self.restartable() => return selected.map(Action::Restart),
+            KeyCode::Char(c @ ('r' | 'H' | 'S' | 'p')) if self.is_argo_app() => {
+                return selected.map(|k| Action::Argo(k, argo_op(c)));
+            }
             KeyCode::Esc | KeyCode::Char('q') if self.list.query.is_empty() => {
                 return Some(Action::Close);
             }

@@ -322,6 +322,11 @@ pub fn restartable(w: Pane) -> bool {
     matches!(w, Pane::Deployment | Pane::StatefulSet | Pane::DaemonSet)
 }
 
+/// `r` `H` `S` `p`: Argo CD Applications can be refreshed, synced and have auto-sync paused.
+pub fn argo_app(w: Pane) -> bool {
+    w == Pane::Application
+}
+
 /// Whether Enter on this kind should open its pods.
 pub fn has_pods(w: Pane) -> bool {
     matches!(

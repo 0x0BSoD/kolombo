@@ -1066,6 +1066,42 @@ const SCALE_HINTS: Hints = &[
     ("A", "asc/desc"),
     ("Esc", "back"),
 ];
+// Argo CD Applications: Enter walks to the resource tree.
+const ARGO_HINTS_NS: Hints = &[
+    ("Enter", "open next"),
+    ("r", "refresh"),
+    ("H", "hard refresh"),
+    ("S", "sync"),
+    ("p", "pause/resume auto-sync"),
+    ("^n", "namespace"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("Space", "select"),
+    ("^d", "delete"),
+    ("< >", "sort column"),
+    ("A", "asc/desc"),
+    ("Esc", "back"),
+];
+const ARGO_HINTS: Hints = &[
+    ("Enter", "open next"),
+    ("r", "refresh"),
+    ("H", "hard refresh"),
+    ("S", "sync"),
+    ("p", "pause/resume auto-sync"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("Space", "select"),
+    ("^d", "delete"),
+    ("< >", "sort column"),
+    ("A", "asc/desc"),
+    ("Esc", "back"),
+];
 // Types with a next level down (Gateway API, Ingress...): Enter walks the hierarchy.
 const HOP_HINTS_NS: Hints = &[
     ("Enter", "open next"),
@@ -1977,6 +2013,10 @@ enum Modal {
         kind: String,
         yes: bool,
     },
+    ArgoSync {
+        key: String,
+        yes: bool,
+    },
     Contexts {
         query: String,
         sel: usize,
@@ -2396,6 +2436,41 @@ fn render_modal(
                     Block::bordered()
                         .border_style(Style::new().fg(Color::Yellow))
                         .title(" Restart (y/n, Enter) "),
+                ),
+                area,
+            );
+        }
+        Modal::ArgoSync { key, yes } => {
+            let area = frame
+                .area()
+                .centered(Constraint::Percentage(55), Constraint::Length(6));
+            frame.render_widget(Clear, area);
+            let button = |label: &str, focused: bool| {
+                let style = if focused {
+                    Style::new().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::new()
+                };
+                Span::styled(format!(" {label} "), style)
+            };
+            let text = vec![
+                Line::from(format!("Sync Application \"{key}\"?")),
+                Line::from(Span::styled(
+                    "applies the target revision to the cluster",
+                    Style::new().fg(crate::theme::DIM),
+                )),
+                Line::raw(""),
+                Line::from(vec![
+                    button("Yes", *yes),
+                    Span::raw("   "),
+                    button("No", !*yes),
+                ]),
+            ];
+            frame.render_widget(
+                Paragraph::new(text).centered().block(
+                    Block::bordered()
+                        .border_style(Style::new().fg(Color::Yellow))
+                        .title(" Sync (y/n, Enter) "),
                 ),
                 area,
             );
@@ -3619,6 +3694,34 @@ fn run_app(
                         yes,
                     }),
                 },
+                Modal::ArgoSync { key: k, yes } => match key.code {
+                    code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
+                        if let Some(g) = &generic {
+                            let real = k.rsplit('/').next().unwrap_or(&k).to_string();
+                            match find_in(g.store(), &k).map(|o| argo_panes::sync_patch(&o)) {
+                                Some(Ok(patch)) => {
+                                    let api = g.api_for(&k);
+                                    let done = format!("{real} sync started");
+                                    spawn_op(
+                                        rt,
+                                        &tx,
+                                        &mut activity,
+                                        format!("syncing {real}"),
+                                        async move { patch_message(api, real, patch, done).await },
+                                    );
+                                }
+                                Some(Err(e)) => message = format!("{real}: {e}"),
+                                None => {}
+                            }
+                        }
+                        None
+                    }
+                    KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => None,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l') => {
+                        Some(Modal::ArgoSync { key: k, yes: !yes })
+                    }
+                    _ => Some(Modal::ArgoSync { key: k, yes }),
+                },
                 Modal::Contexts {
                     mut query,
                     sel,
@@ -4279,6 +4382,37 @@ fn run_app(
                         kind: kind.clone(),
                         yes: false,
                     })
+                }
+                Some(generic_view::Action::Argo(key, op)) => {
+                    use generic_view::ArgoOp;
+                    let real = key.rsplit('/').next().unwrap_or(&key).to_string();
+                    if let (ArgoOp::Sync, Some(_)) = (op, &generic) {
+                        modal = Some(Modal::ArgoSync { key, yes: false });
+                    } else if let Some(g) = &generic {
+                        let app = find_in(g.store(), &key);
+                        let job = match (op, app) {
+                            (ArgoOp::Refresh | ArgoOp::HardRefresh, _) => Ok((
+                                argo_panes::refresh_patch(matches!(op, ArgoOp::HardRefresh)),
+                                "refresh requested",
+                            )),
+                            (_, Some(o)) => argo_panes::pause_patch(&o),
+                            (_, None) => Err("not found"),
+                        };
+                        match job {
+                            Ok((patch, msg)) => {
+                                let api = g.api_for(&key);
+                                let done = format!("{real}: {msg}");
+                                spawn_op(
+                                    rt,
+                                    &tx,
+                                    &mut activity,
+                                    format!("argo {real}"),
+                                    async move { patch_message(api, real, patch, done).await },
+                                );
+                            }
+                            Err(e) => message = format!("{real}: {e}"),
+                        }
+                    }
                 }
                 Some(generic_view::Action::Delete(names)) => {
                     modal = Some(Modal::Delete {
