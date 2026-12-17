@@ -47,7 +47,7 @@ use ratatui::{
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::Debug,
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::Hash,
     process::Command,
     sync::{
         Arc, Mutex, OnceLock,
@@ -1430,19 +1430,7 @@ fn render_details(frame: &mut Frame, area: Rect, d: &Details, sel: &mut TableSta
 /// One label as `prefix/key=value`: no background blocks, so long lists stay calm. The key name takes
 /// a color hashed from the key (same key, same color), the prefix and `=` are dim, the value is neutral.
 fn pill(key: &str, value: &str) -> Vec<Span<'static>> {
-    const PALETTE: [Color; 8] = [
-        Color::Rgb(137, 180, 250),
-        Color::Rgb(166, 227, 161),
-        Color::Rgb(249, 226, 175),
-        Color::Rgb(245, 194, 231),
-        Color::Rgb(148, 226, 213),
-        Color::Rgb(250, 179, 135),
-        Color::Rgb(203, 166, 247),
-        Color::Rgb(243, 139, 168),
-    ];
-    let mut h = DefaultHasher::new(); // fixed keys: stable across runs
-    key.hash(&mut h);
-    let color = PALETTE[(h.finish() % PALETTE.len() as u64) as usize];
+    let color = theme::hashed(key);
     let dim = Style::new().fg(theme::DIM);
     let (prefix, name) = key.rsplit_once('/').map_or(("", key), |(p, n)| (p, n));
     let mut spans = Vec::with_capacity(4);
@@ -2861,14 +2849,15 @@ fn render_list(
         .map(|(_, c)| c)
         .collect();
     let rows = visible.iter().map(|n| {
-        let age = Cell::from(format_age(now - n.created));
+        let age_text = format_age(now - n.created);
+        let age = Cell::from(age_text.clone()).style(Style::new().fg(theme::age(&age_text)));
         if let (Some(extra), true) = (&n.extra, workload.is_some()) {
             let mut cells = vec![name_cell(n), status_cell(n)];
-            cells.extend(
-                extra
-                    .iter()
-                    .map(|(t, c)| Cell::from(t.clone()).style(Style::new().fg(*c))),
-            );
+            let titles = columns.iter().filter(|c| c.1.is_none()).map(|c| c.0);
+            cells.extend(extra.iter().zip(titles).map(|((t, c), title)| {
+                let c = if *c == Color::Reset { theme::auto(title, t) } else { *c };
+                Cell::from(t.clone()).style(Style::new().fg(c))
+            }));
             cells.push(age);
             return mk(cells, hide_status);
         }
@@ -2896,9 +2885,22 @@ fn render_list(
                 mk(
                     vec![
                         name_cell(n),
-                        Cell::from(p.ready.clone()),
+                        Cell::from(p.ready.clone()).style(Style::new().fg(
+                            match p.ready.split_once('/').and_then(|(r, t)| {
+                                Some((r.parse::<u64>().ok()?, t.parse::<u64>().ok()?))
+                            }) {
+                                Some((r, t)) => panes::ratio(r, t),
+                                None => Color::Reset,
+                            },
+                        )),
                         status_cell(n),
-                        Cell::from(p.restarts.clone()),
+                        Cell::from(p.restarts.clone()).style(Style::new().fg(
+                            match p.restarts.parse::<u64>() {
+                                Ok(0) | Err(_) => theme::DIM,
+                                Ok(1..=4) => Color::Yellow,
+                                Ok(_) => Color::Red,
+                            },
+                        )),
                         Cell::from(usage_bar(u.map(|u| u.cpu), p.cpu_req, p.cpu_lim)),
                         Cell::from(cpu_text(p.cpu_req)),
                         Cell::from(cpu_text(p.cpu_lim)),
