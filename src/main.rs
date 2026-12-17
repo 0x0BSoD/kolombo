@@ -1427,8 +1427,9 @@ fn render_details(frame: &mut Frame, area: Rect, d: &Details, sel: &mut TableSta
     );
 }
 
-/// One padded, colored "pill". Same text always gets the same color.
-fn pill(key: &str, value: &str) -> Span<'static> {
+/// One label as `prefix/key=value`: no background blocks, so long lists stay calm. The key name takes
+/// a color hashed from the key (same key, same color), the prefix and `=` are dim, the value is neutral.
+fn pill(key: &str, value: &str) -> Vec<Span<'static>> {
     const PALETTE: [Color; 8] = [
         Color::Rgb(137, 180, 250),
         Color::Rgb(166, 227, 161),
@@ -1442,10 +1443,16 @@ fn pill(key: &str, value: &str) -> Span<'static> {
     let mut h = DefaultHasher::new(); // fixed keys: stable across runs
     key.hash(&mut h);
     let color = PALETTE[(h.finish() % PALETTE.len() as u64) as usize];
-    Span::styled(
-        format!(" {key}={value} "),
-        Style::new().bg(color).fg(Color::Black),
-    )
+    let dim = Style::new().fg(theme::DIM);
+    let (prefix, name) = key.rsplit_once('/').map_or(("", key), |(p, n)| (p, n));
+    let mut spans = Vec::with_capacity(4);
+    if !prefix.is_empty() {
+        spans.push(Span::styled(format!("{prefix}/"), dim));
+    }
+    spans.push(Span::styled(name.to_string(), Style::new().fg(color)));
+    spans.push(Span::styled("=", dim));
+    spans.push(Span::styled(value.to_string(), Style::new().fg(Color::Gray)));
+    spans
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -2758,9 +2765,11 @@ fn render_list(
     let now = jiff::Timestamp::now().as_second();
     let labels_cell = |n: &Item| {
         let mut spans = Vec::new();
-        for (k, v) in &n.labels {
-            spans.push(pill(k, v));
-            spans.push(Span::raw(" "));
+        for (i, (k, v)) in n.labels.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled("  ·  ", Style::new().fg(theme::DIM)));
+            }
+            spans.extend(pill(k, v));
         }
         Cell::from(Line::from(spans))
     };
