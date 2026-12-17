@@ -30,7 +30,10 @@ pub fn hashed(s: &str) -> Color {
 /// ports magenta, categorical columns (TYPE, KIND, CLASS...) hashed. `Reset` when nothing fits.
 pub fn auto(title: &str, text: &str) -> Color {
     let t = text.trim();
-    if matches!(t, "" | "-" | "<none>" | "<unset>" | "<pending>" | "<unknown>" | "None") {
+    if matches!(
+        t,
+        "" | "-" | "<none>" | "<unset>" | "<pending>" | "<unknown>" | "None"
+    ) {
         return DIM;
     }
     if t.contains("/TCP") || t.contains("/UDP") || t.contains("/SCTP") {
@@ -41,7 +44,14 @@ pub fn auto(title: &str, text: &str) -> Color {
         return Color::Cyan;
     }
     const CATEGORICAL: [&str; 8] = [
-        "TYPE", "KIND", "CLASS", "STRATEGY", "PROVISIONER", "POLICY", "ACCESS", "MODE",
+        "TYPE",
+        "KIND",
+        "CLASS",
+        "STRATEGY",
+        "PROVISIONER",
+        "POLICY",
+        "ACCESS",
+        "MODE",
     ];
     if CATEGORICAL.iter().any(|c| title.contains(c)) {
         return hashed(t);

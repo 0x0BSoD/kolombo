@@ -1439,7 +1439,10 @@ fn pill(key: &str, value: &str) -> Vec<Span<'static>> {
     }
     spans.push(Span::styled(name.to_string(), Style::new().fg(color)));
     spans.push(Span::styled("=", dim));
-    spans.push(Span::styled(value.to_string(), Style::new().fg(Color::Gray)));
+    spans.push(Span::styled(
+        value.to_string(),
+        Style::new().fg(Color::Gray),
+    ));
     spans
 }
 
@@ -2855,7 +2858,11 @@ fn render_list(
             let mut cells = vec![name_cell(n), status_cell(n)];
             let titles = columns.iter().filter(|c| c.1.is_none()).map(|c| c.0);
             cells.extend(extra.iter().zip(titles).map(|((t, c), title)| {
-                let c = if *c == Color::Reset { theme::auto(title, t) } else { *c };
+                let c = if *c == Color::Reset {
+                    theme::auto(title, t)
+                } else {
+                    *c
+                };
                 Cell::from(t.clone()).style(Style::new().fg(c))
             }));
             cells.push(age);

@@ -490,9 +490,14 @@ pub(crate) fn meter(
 fn render_meters(frame: &mut Frame, area: Rect, s: &Snapshot) {
     let inner = panel("").inner(area);
     frame.render_widget(panel(""), area);
-    let [cpu, mem, pods] = Layout::horizontal([Constraint::Fill(1); 3])
-        .spacing(3)
-        .areas(inner);
+    let [cpu, mem, pods, eff] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Fill(1),
+        Constraint::Fill(1),
+        Constraint::Length(22),
+    ])
+    .spacing(3)
+    .areas(inner);
     let ratio = |n: u64, d: u64| if d == 0 { 0.0 } else { n as f64 / d as f64 };
     // without metrics-server the bar falls back to what pods request
     let resource = |frame: &mut Frame,
@@ -526,6 +531,46 @@ fn render_meters(frame: &mut Frame, area: Rect, s: &Snapshot) {
         0.0,
         ORANGE,
     );
+    render_efficiency(frame, eff, s);
+}
+
+/// 0..=10: how closely use matches what pods request. 10 = requests fit use; low = reserved but
+/// idle (waste) or used beyond the request (no headroom guarantee). `None` without metrics or requests.
+pub(crate) fn efficiency(used: Option<u64>, requested: u64) -> Option<u8> {
+    let used = used? as f64;
+    if requested == 0 {
+        return None;
+    }
+    let r = requested as f64;
+    Some((used.min(r) / used.max(r) * 10.0).round() as u8)
+}
+
+/// Same two-line shape as the meters: a title, then one score per resource.
+fn render_efficiency(frame: &mut Frame, area: Rect, s: &Snapshot) {
+    let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
+    let bold = Style::new()
+        .fg(crate::theme::DIM)
+        .add_modifier(Modifier::BOLD);
+    frame.render_widget(Paragraph::new(Span::styled("Efficiency", bold)), head);
+    let score = |name: &'static str, t: Totals, color: Color| {
+        let mut v = vec![Span::styled(name, Style::new().fg(color))];
+        match efficiency(t.used, t.requested) {
+            Some(n) => {
+                let c = match n {
+                    0..=3 => Color::Rgb(240, 110, 110),
+                    4..=6 => Color::Rgb(240, 200, 100),
+                    _ => Color::Rgb(130, 220, 130),
+                };
+                v.push(Span::styled(format!(" {n}/10"), Style::new().fg(c)));
+            }
+            None => v.push(Span::styled(" n/a", Style::new().fg(crate::theme::DIM))),
+        }
+        v
+    };
+    let mut line = score("CPU", s.cpu, BLUE);
+    line.push(Span::raw("  "));
+    line.extend(score("Mem", s.mem, PURPLE));
+    frame.render_widget(Paragraph::new(Line::from(line)), body);
 }
 
 fn render_workloads(frame: &mut Frame, area: Rect, s: &Snapshot) {
@@ -835,6 +880,16 @@ mod tests {
     }
 
     #[test]
+    fn efficiency_is_use_versus_request() {
+        assert_eq!(efficiency(Some(50), 100), Some(5));
+        assert_eq!(efficiency(Some(100), 100), Some(10));
+        assert_eq!(efficiency(Some(200), 100), Some(5)); // over the request is as bad as under
+        assert_eq!(efficiency(Some(0), 100), Some(0));
+        assert_eq!(efficiency(Some(5), 0), None);
+        assert_eq!(efficiency(None, 100), None);
+    }
+
+    #[test]
     fn screen_renders_every_section() {
         let ev = |id: &str, kind: &str, reason: &str| Ev {
             id: id.into(),
@@ -878,13 +933,13 @@ mod tests {
         };
         let mut view = View::default();
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 30)).unwrap();
         terminal
             .draw(|f| draw(f, f.area(), &snap, &info, "", &mut view))
             .unwrap();
         let text: String = (0..30)
             .map(|y| {
-                (0..140)
+                (0..200)
                     .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string())
                     .collect::<String>()
                     + "\n"
@@ -899,6 +954,9 @@ mod tests {
             "2000m/8000m",
             "req 4.0Gi/16.0Gi",
             "40/330",
+            "Efficiency",
+            "CPU 4/10",
+            "Mem n/a",
             "2 not ready",
             "✓",
             "none",
