@@ -3,11 +3,12 @@
 
 use crate::resources::ResourceInfo;
 use crate::{
-    ARGO_HINTS, ARGO_HINTS_NS, Details, GENERIC_DETAILS_HINTS, GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS,
-    HOP_HINTS, HOP_HINTS_NS, Hints, Item, ListKind, ListView, MetricsState, NODE_DETAILS_HINTS,
-    NODE_HINTS, PodFilter, ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS, SCALE_HINTS_NS,
-    SERVICE_HINTS, SERVICE_HINTS_NS, WORKLOAD_HINTS, WORKLOAD_HINTS_NS, YAML_HINTS, created_secs,
-    created_text, field, labels_of, render_details, render_list, status_span, visible_items,
+    ARGO_HINTS, ARGO_HINTS_NS, Details, GENERIC_DETAILS_HINTS, GENERIC_DETAILS_HINTS_NS,
+    GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS, HOP_HINTS_NS, Hints, Item, ListKind, ListView,
+    MetricsState, NODE_DETAILS_HINTS, NODE_HINTS, PodFilter, ROUTES_HINTS, ROUTES_HINTS_NS,
+    SCALE_HINTS, SCALE_HINTS_NS, SERVICE_HINTS, SERVICE_HINTS_NS, WORKLOAD_HINTS,
+    WORKLOAD_HINTS_NS, YAML_HINTS, created_secs, created_text, field, labels_of, render_details,
+    render_list, status_span, visible_items,
     yaml_view::{Outcome, YamlView},
 };
 use crate::{net_panes, nodes, panes};
@@ -54,8 +55,8 @@ pub enum Action {
     Delete(Vec<String>), // list keys
     PortForward(String), // list key of a Service: opens the ports popup
     Edit(String),
-    Scale(String),   // list key: ask for a replica count
-    Restart(String), // list key: ask to roll the pods
+    Scale(String),        // list key: ask for a replica count
+    Restart(String),      // list key: ask to roll the pods
     Argo(String, ArgoOp), // list key: refresh, sync or pause an Argo CD Application
     Images {
         title: String,
