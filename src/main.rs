@@ -861,6 +861,7 @@ const PF_HINTS: Hints = &[
 ];
 const SERVICE_HINTS: Hints = &[
     ("Enter", "pods"),
+    ("l", "logs"),
     ("^f", "port forward"),
     ("d", "describe"),
     ("/", "search"),
@@ -875,6 +876,7 @@ const SERVICE_HINTS: Hints = &[
 ];
 const SERVICE_HINTS_NS: Hints = &[
     ("Enter", "pods"),
+    ("l", "logs"),
     ("^f", "port forward"),
     ("^n", "namespace"),
     ("d", "describe"),
@@ -988,6 +990,7 @@ const NODE_DETAILS_HINTS: Hints = &[
 // The `_NS` variants are for namespaced types: they also list the namespace picker.
 const WORKLOAD_HINTS_NS: Hints = &[
     ("Enter", "pods"),
+    ("l", "logs"),
     ("^n", "namespace"),
     ("d", "describe"),
     ("/", "search"),
@@ -1023,6 +1026,7 @@ const GENERIC_DETAILS_HINTS_NS: Hints = &[
 ];
 const WORKLOAD_HINTS: Hints = &[
     ("Enter", "pods"),
+    ("l", "logs"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -1037,6 +1041,7 @@ const WORKLOAD_HINTS: Hints = &[
 // Workloads that can be scaled and/or restarted (a key for a thing the kind lacks just says so).
 const SCALE_HINTS_NS: Hints = &[
     ("Enter", "pods"),
+    ("l", "logs"),
     ("s", "scale"),
     ("R", "restart"),
     ("^n", "namespace"),
@@ -1053,6 +1058,7 @@ const SCALE_HINTS_NS: Hints = &[
 ];
 const SCALE_HINTS: Hints = &[
     ("Enter", "pods"),
+    ("l", "logs"),
     ("s", "scale"),
     ("R", "restart"),
     ("d", "describe"),
@@ -3423,7 +3429,12 @@ fn run_app(
         } else if let Some(g) = &generic {
             crumbs.truncate(1);
             crumbs.extend(g.crumbs());
-            g.hints()
+            if logs.is_some() {
+                crumbs.push("Logs".into());
+                LOG_HINTS // logs opened from this list
+            } else {
+                g.hints()
+            }
         } else if let Some(v) = &yaml {
             crumbs.push(v.name());
             crumbs.push("YAML".into());
@@ -4292,6 +4303,19 @@ fn run_app(
                             .and_then(|p| u16::try_from(p["port"].as_u64()?).ok());
                         modal = Some(Modal::PortForward(port_forward::Dialog::new(target, port)));
                     }
+                }
+                Some(generic_view::Action::Logs {
+                    scope,
+                    labels,
+                    title,
+                }) => {
+                    logs = Some(log_view::LogView::group(
+                        client.clone(),
+                        rt.clone(),
+                        scope,
+                        labels,
+                        title,
+                    ));
                 }
                 Some(generic_view::Action::Tree(src)) => {
                     tree = Some(tree_view::TreeView::open(rt, client, src))

@@ -41,6 +41,11 @@ pub enum Action {
         scope: Option<String>,
         filter: PodFilter,
     }, // Enter on a node or workload: its pods
+    Logs {
+        scope: Option<String>,
+        labels: String,
+        title: String,
+    }, // `l` on a workload or service: merged logs of its pods
     Tree(crate::tree_view::Source), // Enter on an Argo CD Application: its resource tree
     Open {
         targets: Vec<net_panes::Target>,
@@ -656,6 +661,7 @@ impl GenericView {
                 return (!keys.is_empty()).then_some(Action::Uncordon(keys));
             }
             KeyCode::Char('C') if node => return selected.map(Action::Drain),
+            KeyCode::Char('l') => return selected.and_then(|k| self.logs(&k)),
             KeyCode::Char('d') | KeyCode::Enter => self.viewing = selected,
             KeyCode::Char('y') => {
                 if let Some(k) = selected {
@@ -708,6 +714,25 @@ impl GenericView {
                 },
             },
         })
+    }
+
+    /// `l`: the logs of whatever Enter would list as pods.
+    fn logs(&self, key: &str) -> Option<Action> {
+        let action = if panes::kind_of(&self.info).is_some_and(panes::has_pods) {
+            self.workload_pods(key)
+        } else if panes::kind_of(&self.info).is_some_and(net_panes::has_hop) {
+            self.hop(key, false)
+        } else {
+            None
+        };
+        match action? {
+            Action::Pods { scope, filter } => Some(Action::Logs {
+                scope,
+                labels: filter.labels?,
+                title: filter.crumbs.join("/"),
+            }),
+            _ => None,
+        }
     }
 
     /// The pods a workload selects: its own namespace plus its `spec.selector`.

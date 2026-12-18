@@ -46,7 +46,9 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   annotations. `Enter` on a container shows its full spec (command, args, env sources, ports,
   mounts, probes, resources, security context) and, with metrics-server, CPU and memory graphs.
 - **Logs** for one or all containers of a pod, merged by timestamp, with time ranges, autoscroll,
-  wrapping and a bare fullscreen mode for copy and paste.
+  wrapping and a bare fullscreen mode for copy and paste. `l` on a Deployment, StatefulSet,
+  DaemonSet, ReplicaSet, Job, Service or NetworkPolicy merges the logs of all its pods; pods that
+  start later (a rollout) join automatically.
 - **YAML pane** with highlighting, folding, vim keys, visual selection and copy.
 - **Edit in `$EDITOR`**, delete with confirmation, create namespaces.
 - **Cordon, uncordon and drain** (with the usual `kubectl drain` options).
@@ -95,7 +97,7 @@ Press `?` in any view for the keys of that view. The main ones:
 | `Ctrl+f` | Port forward a pod or Service |
 | `s` `R` | Deployment, StatefulSet, ReplicaSet, ReplicationController: scale; Deployment, StatefulSet, DaemonSet: rolling restart (asks first) |
 | `Ctrl+x` | Switch kubeconfig context without restarting |
-| `l` | Logs of the pod (in a container view: that container) |
+| `l` | Logs of the pod (in a container view: that container); on a workload or Service: logs of all its pods |
 | `c` `u` `C` | Node: cordon, uncordon, drain (Shift+c opens the options) |
 | `Esc` | Back (namespace list → dashboard, dashboard: quit) |
 | `q` | Back one level, like `Esc`; on the dashboard and the namespace list it quits |

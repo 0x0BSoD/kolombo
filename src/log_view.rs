@@ -2,7 +2,10 @@
 
 use futures::{AsyncBufReadExt, StreamExt};
 use k8s_openapi::{api::core::v1::Pod, jiff::Timestamp};
-use kube::{Api, api::LogParams};
+use kube::{
+    Api, Client, ResourceExt,
+    api::{ListParams, LogParams},
+};
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -12,14 +15,21 @@ use ratatui::{
     widgets::{Block, Paragraph},
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{runtime::Handle, task::JoinHandle};
+use tokio::{
+    runtime::Handle,
+    task::{AbortHandle, JoinHandle, JoinSet},
+};
 
 const CAP: usize = 20_000; // lines kept; the oldest go first
 const RETRY: Duration = Duration::from_secs(3);
+const RESCAN: Duration = Duration::from_secs(5); // how often a group looks for new or gone pods
+const MAX_STREAMS: usize = 50; // containers followed at once in a group
+const NAME_MAX: usize = 32; // longest source label shown
+const NO_SOURCE: usize = usize::MAX; // notes that belong to no container
 const PALETTE: [Color; 6] = [
     Color::Cyan,
     Color::Magenta,
@@ -38,7 +48,7 @@ enum Range {
 struct LogLine {
     ts: i128, // unix nanoseconds, the merge key
     clock: String,
-    container: usize, // index into LogView::containers
+    container: usize, // index into Buf::names
     text: String,
     note: bool, // our own message (stream error), not pod output
 }
@@ -46,6 +56,23 @@ struct LogLine {
 #[derive(Default)]
 struct Buf {
     lines: VecDeque<LogLine>, // sorted by ts
+    names: Vec<String>,       // one label per followed container; LogLine::container indexes it
+}
+
+/// Keep the end of a long label: for pods it is the part that tells them apart.
+fn short(name: &str) -> String {
+    let n = name.chars().count();
+    if n <= NAME_MAX {
+        return name.to_string();
+    }
+    let tail: String = name.chars().skip(n - (NAME_MAX - 1)).collect();
+    format!("…{tail}")
+}
+
+fn register(shared: &Mutex<Buf>, label: &str) -> usize {
+    let mut b = shared.lock().unwrap();
+    b.names.push(short(label));
+    b.names.len() - 1
 }
 
 /// `2026-11-23T10:15:30.123456789Z message` -> timestamp + message. Lines without a timestamp
@@ -142,11 +169,99 @@ async fn follow(
     }
 }
 
+/// Follow every container of the pods a label selector matches, and keep looking: pods that
+/// appear later (a rollout, a scale-up) join, pods that are gone stop.
+async fn supervise(
+    client: Client,
+    scope: Option<String>,
+    labels: String,
+    range: Range,
+    shared: Arc<Mutex<Buf>>,
+) {
+    let pods: Api<Pod> = match &scope {
+        Some(ns) => Api::namespaced(client.clone(), ns),
+        None => Api::all(client.clone()),
+    };
+    let lp = ListParams::default().labels(&labels);
+    // Dropping the set (this task being aborted) aborts every stream in it.
+    let mut set = JoinSet::new();
+    let mut running: HashMap<(String, String, String), AbortHandle> = HashMap::new();
+    let mut last_note = String::new();
+    loop {
+        match pods.list(&lp).await {
+            Ok(list) => {
+                last_note.clear();
+                let mut alive = HashSet::new();
+                for pod in list.items {
+                    let (ns, name) = (pod.namespace().unwrap_or_default(), pod.name_any());
+                    let containers = crate::container_names(&pod);
+                    let many = containers.len() > 1;
+                    for c in containers {
+                        let key = (ns.clone(), name.clone(), c.clone());
+                        alive.insert(key.clone());
+                        if running.contains_key(&key) {
+                            continue;
+                        }
+                        if running.len() >= MAX_STREAMS {
+                            let msg = format!("showing the first {MAX_STREAMS} containers only");
+                            if msg != last_note {
+                                push(&shared, note_or_plain(NO_SOURCE, &msg, true));
+                                last_note = msg;
+                            }
+                            continue;
+                        }
+                        let label = if many {
+                            format!("{name}/{c}")
+                        } else {
+                            name.clone()
+                        };
+                        let index = register(&shared, &label);
+                        let api = Api::namespaced(client.clone(), &ns);
+                        let handle =
+                            set.spawn(follow(api, name.clone(), c, index, range, shared.clone()));
+                        running.insert(key, handle);
+                    }
+                }
+                running.retain(|k, h| {
+                    let keep = alive.contains(k);
+                    if !keep {
+                        h.abort();
+                    }
+                    keep
+                });
+            }
+            Err(e) => {
+                let msg = format!("{e}");
+                if msg != last_note {
+                    push(&shared, note_or_plain(NO_SOURCE, &msg, true));
+                    last_note = msg;
+                }
+            }
+        }
+        // Reap finished (aborted) streams so the set does not grow.
+        while set.try_join_next().is_some() {}
+        tokio::time::sleep(RESCAN).await;
+    }
+}
+
+enum Source {
+    /// Some containers of one pod.
+    Pod {
+        api: Api<Pod>,
+        containers: Vec<String>,
+    },
+    /// All pods matching a selector.
+    Group {
+        client: Client,
+        scope: Option<String>,
+        labels: String,
+    },
+}
+
 pub struct LogView {
-    containers: Vec<String>,
-    api: Api<Pod>,
+    source: Source,
     rt: Handle,
-    pod: String,
+    title: String, // the pod, or the workload a group was opened from
     range: Range,
     follow: bool, // "autoscroll"
     wrap: bool,
@@ -168,11 +283,30 @@ impl Drop for LogView {
 
 impl LogView {
     pub fn new(api: Api<Pod>, rt: Handle, pod: String, containers: Vec<String>) -> Self {
+        Self::with(Source::Pod { api, containers }, rt, pod)
+    }
+
+    /// Merged logs of every pod that `labels` selects in `scope` (None = all namespaces).
+    pub fn group(
+        client: Client,
+        rt: Handle,
+        scope: Option<String>,
+        labels: String,
+        title: String,
+    ) -> Self {
+        let source = Source::Group {
+            client,
+            scope,
+            labels,
+        };
+        Self::with(source, rt, title)
+    }
+
+    fn with(source: Source, rt: Handle, title: String) -> Self {
         let mut v = Self {
-            containers,
-            api,
+            source,
             rt,
-            pod,
+            title,
             range: Range::Minutes(1),
             follow: true,
             wrap: false,
@@ -191,19 +325,39 @@ impl LogView {
         // A fresh buffer per start: a task that is aborted mid-poll can still write once more,
         // and it must write into the old one.
         self.shared = Arc::default();
-        self.tasks = (0..self.containers.len())
-            .map(|i| {
-                // `self.pod` may be a `namespace/name` list key; the API wants the bare name.
-                let pod = self.pod.rsplit('/').next().unwrap_or(&self.pod).to_string();
-                let (api, name, shared) = (
-                    self.api.clone(),
-                    self.containers[i].clone(),
-                    self.shared.clone(),
-                );
-                let range = self.range;
-                self.rt.spawn(follow(api, pod, name, i, range, shared))
-            })
-            .collect();
+        let (range, shared) = (self.range, self.shared.clone());
+        self.tasks = match &self.source {
+            Source::Pod { api, containers } => {
+                // `title` may be a `namespace/name` list key; the API wants the bare name.
+                let pod = self.title.rsplit('/').next().unwrap_or(&self.title);
+                containers
+                    .iter()
+                    .map(|c| {
+                        let index = register(&shared, c);
+                        let follower = follow(
+                            api.clone(),
+                            pod.to_string(),
+                            c.clone(),
+                            index,
+                            range,
+                            shared.clone(),
+                        );
+                        self.rt.spawn(follower)
+                    })
+                    .collect()
+            }
+            Source::Group {
+                client,
+                scope,
+                labels,
+            } => vec![self.rt.spawn(supervise(
+                client.clone(),
+                scope.clone(),
+                labels.clone(),
+                range,
+                shared,
+            ))],
+        };
     }
 
     fn set_range(&mut self, range: Range) {
@@ -221,7 +375,7 @@ impl LogView {
     }
 
     pub fn pod(&self) -> &str {
-        &self.pod
+        &self.title
     }
 
     fn scroll_to(&mut self, to: usize, last: usize) {
@@ -268,9 +422,11 @@ impl LogView {
     pub fn render(&mut self, frame: &mut Frame, area: Rect, message: &str) {
         let border = if self.full { 0 } else { 2 };
         self.height = area.height.saturating_sub(border).max(1) as usize;
-        let multi = self.containers.len() > 1;
+        let (border, bare) = if self.full { (0, true) } else { (2, false) };
+        let buf = self.shared.lock().unwrap();
+        let multi = buf.names.len() > 1;
         let name_w = if multi {
-            self.containers
+            buf.names
                 .iter()
                 .map(|c| c.chars().count())
                 .max()
@@ -278,7 +434,6 @@ impl LogView {
         } else {
             0
         };
-        let (border, bare) = if self.full { (0, true) } else { (2, false) };
         let fmt = Fmt {
             wrap: self.wrap,
             hscroll: self.hscroll,
@@ -288,14 +443,13 @@ impl LogView {
             bare,
         };
 
-        let buf = self.shared.lock().unwrap();
         let n = buf.lines.len();
         let rows: Vec<Line> = if self.follow {
             // Walk back from the newest line until the screen is full.
             let (mut acc, mut count, mut i) = (Vec::new(), 0, n);
             while i > 0 && count < self.height {
                 i -= 1;
-                let r = fmt.rows(&buf.lines[i], &self.containers);
+                let r = fmt.rows(&buf.lines[i], &buf.names);
                 count += r.len();
                 acc.push(r);
             }
@@ -307,7 +461,7 @@ impl LogView {
             self.top = self.top.min(n.saturating_sub(1));
             let (mut out, mut i) = (Vec::new(), self.top);
             while i < n && out.len() < self.height {
-                out.extend(fmt.rows(&buf.lines[i], &self.containers));
+                out.extend(fmt.rows(&buf.lines[i], &buf.names));
                 i += 1;
             }
             out.truncate(self.height);
@@ -396,8 +550,9 @@ impl Fmt {
         };
         if self.multi && !self.bare {
             let color = PALETTE[l.container % PALETTE.len()];
+            let name = names.get(l.container).map_or("", |n| n.as_str());
             head.push(Span::styled(
-                format!("{:<w$} ", names[l.container], w = self.name_w),
+                format!("{name:<w$} ", w = self.name_w),
                 Style::new().fg(color),
             ));
         }
@@ -472,6 +627,15 @@ mod tests {
             .map(|l| l.text.clone())
             .collect();
         assert_eq!(texts, ["first", "second"]);
+    }
+
+    #[test]
+    fn long_labels_keep_their_tail() {
+        assert_eq!(short("web-1"), "web-1");
+        let long = format!("{}-abc12", "x".repeat(60));
+        let s = short(&long);
+        assert_eq!(s.chars().count(), NAME_MAX);
+        assert!(s.starts_with('…') && s.ends_with("-abc12"));
     }
 
     #[test]
