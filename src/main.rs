@@ -16,6 +16,7 @@ mod panes;
 mod port_forward;
 mod resources;
 mod sanitize;
+mod shell;
 mod spinner;
 mod state;
 mod theme;
@@ -828,12 +829,14 @@ struct HeaderInfo {
     version: Arc<OnceLock<String>>, // filled by a background task; None until the API answers
 }
 
+const NO_CONTEXT: &str = "unknown";
+
 /// Name of the current kubeconfig context.
 fn current_context() -> String {
     kube::config::Kubeconfig::read()
         .ok()
         .and_then(|c| c.current_context)
-        .unwrap_or_else(|| "unknown".into())
+        .unwrap_or_else(|| NO_CONTEXT.into())
 }
 
 type Hints = &'static [(&'static str, &'static str)];
@@ -921,6 +924,7 @@ const POD_HINTS: Hints = &[
     ("d", "describe"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("^s", "shell"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -941,6 +945,7 @@ const POD_DETAILS_HINTS: Hints = &[
     ("l", "logs"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("^s", "shell"),
     ("^d", "delete"),
     ("Esc", "back"),
 ];
@@ -948,6 +953,7 @@ const CONTAINER_HINTS: Hints = &[
     ("j/k", "scroll env"),
     ("l", "logs"),
     ("y", "yaml"),
+    ("^s", "shell"),
     ("Esc", "back"),
 ];
 const LOG_HINTS: Hints = &[
@@ -1993,7 +1999,8 @@ enum Modal {
         pod: String,
         names: Vec<String>,
         sel: usize,
-    }, // log container picker; row 0 = all
+        shell: bool, // picking for a shell instead of logs
+    }, // container picker; for logs, row 0 = all
     Namespaces {
         query: String,
         sel: usize,
@@ -2081,6 +2088,29 @@ fn open_logs(
     };
     (!containers.is_empty())
         .then(|| log_view::LogView::new(p.api_for(&name), rt.clone(), name, containers))
+}
+
+/// Shell into `container` of the pod at list key `key`; what went wrong goes to `message`.
+fn open_shell(
+    terminal: &mut DefaultTerminal,
+    context: &str,
+    pods: &Option<PodLevel>,
+    key: &str,
+    container: &str,
+    message: &mut String,
+) {
+    let Some(pod) = pods.as_ref().and_then(|p| find_in(&p.store, key)) else {
+        return;
+    };
+    let target = shell::Target {
+        context: (context != NO_CONTEXT).then_some(context),
+        namespace: &pod.namespace().unwrap_or_default(),
+        pod: &pod.name_any(),
+        container,
+    };
+    if let Err(e) = shell::open(terminal, &target) {
+        *message = format!("shell failed: {e}");
+    }
 }
 
 fn render_modal(
@@ -2176,13 +2206,17 @@ fn render_modal(
                 &mut state,
             );
         }
-        Modal::Containers { names, sel, .. } => {
+        Modal::Containers {
+            names, sel, shell, ..
+        } => {
             let area = frame.area().centered(
                 Constraint::Length(44),
-                Constraint::Length(names.len() as u16 + 3),
+                Constraint::Length((names.len() + usize::from(!shell)) as u16 + 2),
             );
             frame.render_widget(Clear, area);
-            let rows: Vec<Line> = std::iter::once("all containers".to_string())
+            let rows: Vec<Line> = (!shell)
+                .then(|| "all containers".to_string())
+                .into_iter()
                 .chain(names.iter().cloned())
                 .map(Line::from)
                 .collect();
@@ -2191,7 +2225,11 @@ fn render_modal(
             frame.render_stateful_widget(
                 List::new(items)
                     .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-                    .block(Block::bordered().title(" Logs of (Enter, Esc) ")),
+                    .block(Block::bordered().title(if *shell {
+                        " Shell into (Enter, Esc) "
+                    } else {
+                        " Logs of (Enter, Esc) "
+                    })),
                 area,
                 &mut state,
             );
@@ -4098,24 +4136,42 @@ fn run_app(
                         _ => Some(Modal::Command { query, sel }),
                     }
                 }
-                Modal::Containers { pod, names, sel } => match key.code {
+                Modal::Containers {
+                    pod,
+                    names,
+                    sel,
+                    shell,
+                } => match key.code {
                     KeyCode::Enter => {
-                        let only = sel.checked_sub(1).map(|i| names[i].clone());
-                        logs = open_logs(&pods, rt, pod, only);
+                        if shell {
+                            if let Some(c) = names.get(sel) {
+                                open_shell(terminal, &info.context, &pods, &pod, c, &mut message);
+                            }
+                        } else {
+                            let only = sel.checked_sub(1).map(|i| names[i].clone());
+                            logs = open_logs(&pods, rt, pod, only);
+                        }
                         None
                     }
                     KeyCode::Esc | KeyCode::Char('q') => None,
                     KeyCode::Char('j') | KeyCode::Down => Some(Modal::Containers {
-                        sel: (sel + 1).min(names.len()),
+                        sel: (sel + 1).min(names.len() - usize::from(shell)),
                         pod,
                         names,
+                        shell,
                     }),
                     KeyCode::Char('k') | KeyCode::Up => Some(Modal::Containers {
                         sel: sel.saturating_sub(1),
                         pod,
                         names,
+                        shell,
                     }),
-                    _ => Some(Modal::Containers { pod, names, sel }),
+                    _ => Some(Modal::Containers {
+                        pod,
+                        names,
+                        sel,
+                        shell,
+                    }),
                 },
                 Modal::New(mut input) => match key.code {
                     KeyCode::Enter if !input.is_empty() => {
@@ -4468,6 +4524,7 @@ fn run_app(
         let mut enter_pods: Option<String> = None;
         let mut go_back = false;
         let mut forward_target: Option<String> = None;
+        let mut shell_target: Option<(String, Option<String>)> = None; // (pod, this container)
         if cview.is_some() {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => cview = None,
@@ -4475,6 +4532,12 @@ fn run_app(
                 KeyCode::Char('k') | KeyCode::Up => env_sel.select_previous(),
                 KeyCode::Char('l') => {
                     logs_target = viewing
+                        .clone()
+                        .zip(cview.clone())
+                        .map(|(pod, (c, _))| (pod, Some(c)));
+                }
+                KeyCode::Char('s') if ctrl => {
+                    shell_target = viewing
                         .clone()
                         .zip(cview.clone())
                         .map(|(pod, (c, _))| (pod, Some(c)));
@@ -4503,6 +4566,17 @@ fn run_app(
                         cview = Some((r.raw_name.clone(), r.init));
                         env_sel = TableState::default();
                     }
+                }
+                KeyCode::Char('s') if ctrl && in_pods => {
+                    let rows = details
+                        .as_ref()
+                        .and_then(|d| d.pod.as_ref())
+                        .map(|x| &x.containers);
+                    let i = container_sel.selected().unwrap_or(0);
+                    let container = rows
+                        .and_then(|r| r.get(i.min(r.len().saturating_sub(1))))
+                        .map(|r| r.raw_name.clone());
+                    shell_target = viewing.clone().zip(container).map(|(p, c)| (p, Some(c)));
                 }
                 KeyCode::Char('d') if ctrl => {
                     modal = viewing.clone().map(|name| Modal::Delete {
@@ -4566,6 +4640,9 @@ fn run_app(
                     });
                 }
                 KeyCode::Char('f') if ctrl && in_pods => forward_target = selected.clone(),
+                KeyCode::Char('s') if ctrl && in_pods => {
+                    shell_target = selected.clone().map(|p| (p, None));
+                }
                 KeyCode::Char('/') => typing = true,
                 KeyCode::Char(':') => {
                     modal = Some(Modal::Command {
@@ -4594,7 +4671,12 @@ fn run_app(
                     match (selected.clone(), names.len()) {
                         (Some(pod), 1) => logs_target = Some((pod, None)),
                         (Some(pod), n) if n > 1 => {
-                            modal = Some(Modal::Containers { pod, names, sel: 0 })
+                            modal = Some(Modal::Containers {
+                                pod,
+                                names,
+                                sel: 0,
+                                shell: false,
+                            })
                         }
                         _ => {}
                     }
@@ -4627,6 +4709,34 @@ fn run_app(
         }
         if let Some((name, only)) = logs_target {
             logs = open_logs(&pods, rt, name, only);
+        }
+        if let Some((pod, container)) = shell_target.filter(|_| {
+            let blocked = readonly();
+            if blocked {
+                message = "read-only mode: shell is disabled".into();
+            }
+            !blocked
+        }) {
+            let names = match container {
+                Some(c) => vec![c],
+                None => pods
+                    .as_ref()
+                    .and_then(|p| find_in(&p.store, &pod))
+                    .map(|o| container_names(&o))
+                    .unwrap_or_default(),
+            };
+            match names.as_slice() {
+                [] => {}
+                [c] => open_shell(terminal, &info.context, &pods, &pod, c, &mut message),
+                _ => {
+                    modal = Some(Modal::Containers {
+                        pod,
+                        names,
+                        sel: 0,
+                        shell: true,
+                    })
+                }
+            }
         }
         if go_back {
             if let Some(p) = pods.take() {

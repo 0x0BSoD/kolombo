@@ -49,6 +49,8 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   wrapping and a bare fullscreen mode for copy and paste. `l` on a Deployment, StatefulSet,
   DaemonSet, ReplicaSet, Job, Service or NetworkPolicy merges the logs of all its pods; pods that
   start later (a rollout) join automatically.
+- **Shell** (`Ctrl+s` on a pod or container): `bash`, or `sh` when the container has no `bash`. Runs
+  `kubectl exec`; exit the shell to come back.
 - **YAML pane** with highlighting, folding, vim keys, visual selection and copy.
 - **Edit in `$EDITOR`**, delete with confirmation, create namespaces.
 - **Cordon, uncordon and drain** (with the usual `kubectl drain` options).
@@ -59,6 +61,7 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
 
 - A recent stable Rust toolchain (edition 2024) to build from source.
 - A reachable cluster and a kubeconfig.
+- `kubectl` in `PATH` for the pod shell.
 - [metrics-server](https://github.com/kubernetes-sigs/metrics-server) is optional. Without it the
   usage columns and graphs stay empty and the list says `metrics n/a`.
 - A system clipboard for copying from the YAML pane (`arboard`).
@@ -75,7 +78,7 @@ Run the tests with `cargo test`.
 
 Options: `-n NAMESPACE` starts in a namespace, a resource name or alias starts on that list, and
 `--readonly` refuses every action that changes the cluster (delete, create, scale, restart, edit,
-cordon, drain). The header shows a `READ-ONLY` badge. Port forwards still work.
+cordon, drain, shell). The header shows a `READ-ONLY` badge. Port forwards still work.
 
 ## Keys
 
@@ -95,6 +98,7 @@ Press `?` in any view for the keys of that view. The main ones:
 | `Space` | Mark the highlighted row and move down; `Ctrl+a` marks every visible row, `Esc` clears the marks. `Ctrl+d` then deletes the marked rows, `c`/`u` cordon or uncordon marked nodes |
 | `Ctrl+d` | Delete (asks first); in `:pf`: stop the forward |
 | `Ctrl+f` | Port forward a pod or Service |
+| `Ctrl+s` | Shell into a pod or container (`bash`, else `sh`) |
 | `s` `R` | Deployment, StatefulSet, ReplicaSet, ReplicationController: scale; Deployment, StatefulSet, DaemonSet: rolling restart (asks first) |
 | `Ctrl+x` | Switch kubeconfig context without restarting |
 | `l` | Logs of the pod (in a container view: that container); on a workload or Service: logs of all its pods |
