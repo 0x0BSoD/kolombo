@@ -22,6 +22,7 @@ mod panes;
 mod port_forward;
 mod resources;
 mod sanitize;
+mod selector;
 mod shell;
 mod spinner;
 mod state;
@@ -40,6 +41,7 @@ use k8s_openapi::{
     jiff,
     serde::{Serialize, de::DeserializeOwned},
 };
+use kube::core::SelectorExt;
 use kube::{
     Api, Client, Resource, ResourceExt,
     api::{DeleteParams, ListParams, Patch, PatchParams, PostParams},
@@ -103,11 +105,12 @@ struct Item {
     name: String,
     forwarded: bool, // has a live port forward: marked next to the name
     status: String,
-    created: i64,                        // unix seconds
-    labels: Vec<(String, String)>,       // user labels only, sorted by key
-    pod: Option<PodCols>,                // pod-only columns; None for namespaces
-    node: Option<nodes::NodeCols>,       // node-only columns
-    extra: Option<Vec<(String, Color)>>, // workload columns, in the order of `panes::columns`
+    created: i64,                         // unix seconds
+    labels: Vec<(String, String)>,        // user labels only, sorted by key
+    pod: Option<PodCols>,                 // pod-only columns; None for namespaces
+    node: Option<nodes::NodeCols>,        // node-only columns
+    extra: Option<Vec<(String, Color)>>,  // workload columns, in the order of `panes::columns`
+    selectable: BTreeMap<String, String>, // every label; filled only for a selector search
 }
 
 /// True for `kubernetes.io/...` and `*.kubernetes.io/...` keys (system-managed).
@@ -146,6 +149,7 @@ fn ns_item(ns: &Namespace) -> Item {
         pod: None,
         node: None,
         extra: None,
+        selectable: Default::default(),
     }
 }
 
@@ -365,6 +369,7 @@ fn pod_item(pod: &Pod, all: bool) -> Item {
         pod: Some(pod_cols(pod)),
         node: None,
         extra: None,
+        selectable: Default::default(),
     }
 }
 
@@ -3103,8 +3108,8 @@ fn visible_order(items: &[Item], list: &ListView, matcher: &SkimMatcherV2) -> Ve
 /// What a list shows: filtered by the query, or sorted by the chosen column when there is none.
 fn visible_items<'a>(items: &'a [Item], list: &ListView, matcher: &SkimMatcherV2) -> Vec<&'a Item> {
     let mut visible = filter(items, &list.query, matcher);
-    // With a query, fuzzy rank wins; otherwise apply the chosen sort.
-    if list.query.is_empty() {
+    // With a text query, fuzzy rank wins; otherwise apply the chosen sort.
+    if list.query.is_empty() || selector::is_selector(&list.query) {
         visible.sort_by(|a, b| match list.sort_col {
             Column::Name => a.name.cmp(&b.name),
             Column::Status => a.status.cmp(&b.status),
@@ -3122,6 +3127,12 @@ fn visible_items<'a>(items: &'a [Item], list: &ListView, matcher: &SkimMatcherV2
 fn filter<'a>(items: &'a [Item], query: &str, matcher: &SkimMatcherV2) -> Vec<&'a Item> {
     if query.is_empty() {
         return items.iter().collect();
+    }
+    if selector::is_selector(query) {
+        // nothing while it is invalid: showing everything would let bulk actions hit everything
+        return selector::parse(query).map_or_else(Vec::new, |s| {
+            items.iter().filter(|i| s.matches(&i.selectable)).collect()
+        });
     }
     let needle = query.to_lowercase();
     let mut scored: Vec<(Option<i64>, &Item)> = items
@@ -3449,7 +3460,11 @@ fn render_list(
         let text = if list.query.is_empty() {
             "nothing here - Ctrl+n changes namespace".to_string()
         } else {
-            format!("no match for \"{}\" - Esc clears the search", list.query)
+            if selector::is_selector(&list.query) && selector::parse(&list.query).is_none() {
+                "not a valid selector yet, such as -l app=web,tier!=db".to_string()
+            } else {
+                format!("no match for \"{}\" - Esc clears the search", list.query)
+            }
         };
         let inner = Block::bordered().inner(area);
         if inner.height > 3 {
@@ -3990,6 +4005,8 @@ impl<'a> App<'a> {
 
         // Snapshot of the active level's informer cache; changes as watch events arrive.
         let level = views::listing(&self.stack);
+        // every label, only when the search asks about labels
+        let select = selector::is_selector(&level.list.query);
         let items: Vec<Item> = match &level.pods {
             Some(p) => {
                 let marks = port_forward::marked(
@@ -4004,12 +4021,28 @@ impl<'a> App<'a> {
                         let item = pod_item(o, p.scope.is_none());
                         Item {
                             forwarded: marks.contains(&item.name),
+                            selectable: if select {
+                                o.labels().clone()
+                            } else {
+                                Default::default()
+                            },
                             ..item
                         }
                     })
                     .collect()
             }
-            None => store.state().iter().map(|o| ns_item(o)).collect(),
+            None => store
+                .state()
+                .iter()
+                .map(|o| Item {
+                    selectable: if select {
+                        o.labels().clone()
+                    } else {
+                        Default::default()
+                    },
+                    ..ns_item(o)
+                })
+                .collect(),
         };
         // Copy of the latest usage numbers (cloned so the lock isn't held while drawing).
         let metrics: Option<Arc<MetricsState>> = level
@@ -5700,6 +5733,7 @@ mod tests {
     fn node_list_shows_gauges_roles_and_addresses() {
         use ratatui::{Terminal, backend::TestBackend};
         let item = Item {
+            selectable: Default::default(),
             forwarded: false,
             name: "n1".into(),
             status: "Ready".into(),
@@ -5790,6 +5824,7 @@ mod tests {
     fn workload_list_uses_the_kind_specific_columns() {
         use ratatui::{Terminal, backend::TestBackend};
         let item = Item {
+            selectable: Default::default(),
             forwarded: false,
             name: "web".into(),
             status: "Available".into(),
@@ -5844,6 +5879,7 @@ mod tests {
     fn status_column_is_hidden_when_no_row_has_one() {
         use ratatui::{Terminal, backend::TestBackend};
         let item = |status: &str| Item {
+            selectable: Default::default(),
             forwarded: false,
             name: "cm".into(),
             status: status.into(),
@@ -5921,6 +5957,7 @@ mod tests {
     #[test]
     fn search_covers_columns_but_ranks_name_hits_first() {
         let item = |name: &str, status: &str, extra: &str| Item {
+            selectable: Default::default(),
             forwarded: false,
             name: name.into(),
             status: status.into(),
@@ -6020,6 +6057,7 @@ mod tests {
 
     fn item(name: &str, status: &str, created: i64) -> Item {
         Item {
+            selectable: Default::default(),
             name: name.into(),
             forwarded: false,
             status: status.into(),

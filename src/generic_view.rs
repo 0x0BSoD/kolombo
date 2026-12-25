@@ -189,6 +189,7 @@ fn dyn_item(
         labels: labels_of(&o.metadata, false),
         pod: None,
         extra: workload.map(|w| panes::cells(w, o)),
+        selectable: Default::default(),
         node: nodes.map(|counts| nodes::cols(o, counts.get(&o.name_any()).copied().unwrap_or(0))),
     }
 }
@@ -349,6 +350,7 @@ impl GenericView {
             .or_else(|| nodes::is_nodes(&self.info).then(HashMap::new));
         let keep = |o: &&Arc<DynamicObject>| self.filter.as_ref().is_none_or(|f| (f.keep)(o));
         let table = self.table();
+        let select = crate::selector::is_selector(&self.list.query);
         self.store
             .state()
             .iter()
@@ -361,6 +363,9 @@ impl GenericView {
                     if t.has_status {
                         item.status = status; // shown, sorted and searched as ours would be
                     }
+                }
+                if select {
+                    item.selectable = o.labels().clone();
                 }
                 Item {
                     forwarded: self.forwarded.contains(&item.name),

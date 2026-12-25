@@ -208,6 +208,7 @@ mod tests {
             pod: None,
             node: None,
             extra: Some(vec![("x".into(), Color::Reset); 3]),
+            selectable: Default::default(),
         };
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         let mut list = ListView::sorted(Default::default());

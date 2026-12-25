@@ -583,3 +583,31 @@ fn a_command_from_issues_keeps_their_namespace() {
         );
     });
 }
+
+#[test]
+fn a_label_selector_search_never_shows_everything_by_mistake() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        for (query, rows) in [
+            ("-l app=web", 1),
+            ("-l app!=web", 0),
+            ("-l app in (", 0),
+            ("-l !app", 0),
+        ] {
+            h.key(KeyCode::Char('/'));
+            h.text(query);
+            h.key(KeyCode::Enter);
+            assert_eq!(h.snap.order.len(), rows, "{query}");
+            assert_eq!(h.snap.items.len(), 1, "{query}: the total keeps every row");
+            h.key(KeyCode::Esc);
+        }
+        h.open("deploy");
+        h.row("web");
+        h.key(KeyCode::Char('/'));
+        h.text("-l nope");
+        h.key(KeyCode::Enter);
+        assert!(h.screen().contains("no match"), "{}", h.screen());
+    });
+}

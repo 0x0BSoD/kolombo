@@ -63,7 +63,7 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
 - **Edit in `$EDITOR`**, delete with confirmation, create namespaces. If an edit cannot be saved (bad YAML,
   a conflict, a rejected field), the file is kept and the message says where it is.
 - **Cordon, uncordon and drain** (with the usual `kubectl drain` options).
-- **Search** (`/`: fuzzy on the name, substring on status, roles, IPs, hosts and other columns), sorting by name, status or age, and a namespace picker.
+- **Search** (`/`: fuzzy on the name, substring on status, roles, IPs, hosts and other columns; `/-l app=web,tier!=db` filters by label selector, written as for `kubectl get -l`), sorting by name, status or age, and a namespace picker.
 - **Remembers** the open resource, namespace and sort order between runs.
 
 ## Requirements
