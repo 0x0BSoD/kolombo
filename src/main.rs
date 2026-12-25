@@ -21,9 +21,10 @@ mod spinner;
 mod state;
 mod theme;
 mod tree_view;
+mod watch;
 mod yaml_view;
 
-use futures::StreamExt;
+use anyhow::Context as _;
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use k8s_openapi::{
     api::core::v1::{Container, ContainerState, Event as KubeEvent, Namespace, Pod},
@@ -35,7 +36,7 @@ use kube::{
     Api, Client, Resource, ResourceExt,
     api::{DeleteParams, ListParams, Patch, PatchParams, PostParams},
     core::{ApiResource, DynamicObject, GroupVersionKind},
-    runtime::{WatchStreamExt, reflector, reflector::Store, watcher},
+    runtime::{reflector, reflector::Store, watcher},
 };
 use ratatui::{
     DefaultTerminal, Frame,
@@ -43,12 +44,15 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState},
+    widgets::{
+        Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+    },
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::Debug,
     hash::Hash,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc, Mutex, OnceLock,
@@ -957,6 +961,10 @@ const CONTAINER_HINTS: Hints = &[
     ("Esc", "back"),
 ];
 const LOG_HINTS: Hints = &[
+    ("/", "search"),
+    ("n/N", "next/prev match"),
+    ("m", "matches only"),
+    ("p", "previous"),
     ("1/2/3/0", "1m/5m/15m/all"),
     ("s", "autoscroll"),
     ("w", "wrap"),
@@ -994,6 +1002,31 @@ const NODE_DETAILS_HINTS: Hints = &[
     ("Esc", "back"),
 ];
 // The `_NS` variants are for namespaced types: they also list the namespace picker.
+const CRONJOB_HINTS_NS: Hints = &[
+    ("Enter", "jobs"),
+    ("t", "run now"),
+    ("S", "suspend/resume"),
+    ("^n", "namespace"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("^d", "delete"),
+    ("Esc", "back"),
+];
+const CRONJOB_HINTS: Hints = &[
+    ("Enter", "jobs"),
+    ("t", "run now"),
+    ("S", "suspend/resume"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("^d", "delete"),
+    ("Esc", "back"),
+];
 const WORKLOAD_HINTS_NS: Hints = &[
     ("Enter", "pods"),
     ("l", "logs"),
@@ -1188,6 +1221,16 @@ const GENERIC_DETAILS_HINTS: Hints = &[
     ("e", "edit"),
     ("y", "yaml"),
     ("^d", "delete"),
+    ("Esc", "back"),
+];
+const SECRET_YAML_HINTS: Hints = &[
+    ("x", "decode"),
+    ("j/k", "move"),
+    ("Space", "fold"),
+    ("v", "select"),
+    ("y", "copy"),
+    ("Y", "copy all"),
+    ("s", "service fields"),
     ("Esc", "back"),
 ];
 const YAML_HINTS: Hints = &[
@@ -1515,6 +1558,7 @@ impl Column {
 /// Cursor, search and sort of one list. Each level (namespaces, pods) keeps its own,
 /// so a search typed for pods never filters namespaces and the namespace cursor survives a trip down.
 struct ListView {
+    waiting: bool, // no full list from the API yet
     table: TableState,
     query: String,
     sort_col: Column,
@@ -1525,6 +1569,7 @@ struct ListView {
 impl ListView {
     fn sorted(sort: state::Sort) -> Self {
         Self {
+            waiting: false,
             table: TableState::default().with_selected(Some(0)),
             query: String::new(),
             sort_col: sort.column,
@@ -1571,13 +1616,13 @@ struct PodLevel {
     client: Client,
     api: Api<Pod>,
     store: Store<Pod>,
-    task: tokio::task::JoinHandle<()>, // drives the watcher stream
-    loading: u64,                      // Activity id of the "loading pods" spinner
+    watch: watch::Watch,
+    loading: u64,                           // Activity id of the "loading pods" spinner
     metrics: Arc<Mutex<Arc<MetricsState>>>, // swapped whole by `metrics_task`; a frame clones a pointer
     metrics_task: tokio::task::JoinHandle<()>,
     history: Arc<Mutex<History>>, // written by `metrics_task`, read by the container pane
     events: Store<KubeEvent>,     // pod events of the namespace, for the details view
-    events_task: tokio::task::JoinHandle<()>,
+    _events_watch: watch::Watch,
 }
 
 impl PodLevel {
@@ -1593,9 +1638,7 @@ impl PodLevel {
 impl Drop for PodLevel {
     fn drop(&mut self) {
         // Dropping a JoinHandle only detaches the task; without abort the watch would run forever.
-        self.task.abort();
         self.metrics_task.abort();
-        self.events_task.abort();
     }
 }
 
@@ -1626,26 +1669,15 @@ fn open_pods(
             config = config.labels(labels);
         }
     }
-    // managedFields is 30-50% of an object and never shown (kubectl hides it too): drop it before caching.
-    let stream = reflector(
-        writer,
-        watcher(api.clone(), config).modify(|o| o.metadata.managed_fields = None),
-    )
-    .default_backoff()
-    .applied_objects();
-    let task = rt.spawn(stream.for_each(|_| async {}));
+    let mut watch = watch::spawn(rt, api.clone(), config, writer);
     // Second informer: only events about pods (server-side field selector).
     let (events, event_writer) = reflector::store();
-    let event_stream = reflector(
+    let events_watch = watch::spawn(
+        rt,
+        events_api,
+        watcher::Config::default().fields("involvedObject.kind=Pod"),
         event_writer,
-        watcher(
-            events_api,
-            watcher::Config::default().fields("involvedObject.kind=Pod"),
-        ),
-    )
-    .default_backoff()
-    .applied_objects();
-    let events_task = rt.spawn(event_stream.for_each(|_| async {}));
+    );
     let loading = activity.start(match &filter {
         Some(f) => format!("loading pods of {}", f.crumbs.join("/")),
         None => format!(
@@ -1653,17 +1685,7 @@ fn open_pods(
             scope.as_deref().unwrap_or("all namespaces")
         ),
     });
-    {
-        let (store, tx) = (store.clone(), tx.clone());
-        rt.spawn(async move {
-            // Ok when the first list arrived, Err when the level was closed first. Either way, stop the spinner.
-            let _ = store.wait_until_ready().await;
-            let _ = tx.send(Done {
-                id: loading,
-                message: None,
-            });
-        });
-    }
+    stop_spinner_when_settled(rt, tx, &mut watch, loading);
     // metrics-server only samples every ~15-60s, so poll slowly. Errors mean "not available".
     let metrics: Arc<Mutex<Arc<MetricsState>>> = Arc::default();
     let history: Arc<Mutex<History>> = Arc::default();
@@ -1721,13 +1743,13 @@ fn open_pods(
         client: client.clone(),
         api,
         store,
-        task,
+        watch,
         loading,
         metrics,
         metrics_task,
         history,
         events,
-        events_task,
+        _events_watch: events_watch,
     }
 }
 
@@ -1786,11 +1808,15 @@ async fn main() -> anyhow::Result<()> {
     // The TUI loop is blocking, so it runs on a blocking thread; there it may call rt.block_on.
     tokio::task::spawn_blocking(move || {
         ratatui::run(|terminal| {
+            // Outlives the sessions: a drain started before a context switch keeps running.
+            let mut ops = Ops::new();
             loop {
                 let notice_now = std::mem::take(&mut notice);
                 let exit = run_app(
                     terminal,
                     &session.store,
+                    &mut session.watch,
+                    &mut ops,
                     &session.api,
                     &session.client,
                     &rt,
@@ -1934,8 +1960,9 @@ struct Session {
     client: Client,
     api: Api<Namespace>,
     store: Store<Namespace>,
+    watch: watch::Watch,
     info: HeaderInfo,
-    resource_types: Arc<OnceLock<Vec<resources::ResourceInfo>>>,
+    resource_types: Arc<resources::Catalog>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -1988,26 +2015,25 @@ async fn connect(context: Option<&str>) -> anyhow::Result<Session> {
     }
     // Informer: the watcher streams events, the reflector mirrors them into `store`.
     let (store, writer) = reflector::store();
-    let events = reflector(writer, watcher(api.clone(), watcher::Config::default()))
-        .default_backoff() // retry with backoff on errors instead of ending
-        .applied_objects();
-    // The stream does nothing unless polled, so drive it in a background task.
-    tasks.push(tokio::spawn(events.for_each(|_| async {})));
+    let watch = watch::spawn(
+        &tokio::runtime::Handle::current(),
+        api.clone(),
+        watcher::Config::default(),
+        writer,
+    );
     // Resource types come from API discovery in the background; `:` works with a short built-in list until then.
-    let resource_types: Arc<OnceLock<Vec<resources::ResourceInfo>>> = Arc::default();
+    let resource_types: Arc<resources::Catalog> = Arc::default();
     {
-        let (client, out) = (client.clone(), resource_types.clone());
+        let (client, catalog) = (client.clone(), resource_types.clone());
         tasks.push(tokio::spawn(async move {
-            let found = resources::discover(&client).await;
-            if !found.is_empty() {
-                let _ = out.set(found);
-            }
+            catalog.discover_first(&client).await
         }));
     }
     Ok(Session {
         client,
         api,
         store,
+        watch,
         info,
         resource_types,
         tasks,
@@ -2058,9 +2084,30 @@ async fn patch_message(
     }
 }
 
+fn jobs_api(client: &Client, ns: &str) -> Api<DynamicObject> {
+    let gvk = GroupVersionKind::gvk("batch", "v1", "Job");
+    let resource = ApiResource::from_gvk_with_plural(&gvk, "jobs");
+    Api::namespaced_with(client.clone(), ns, &resource)
+}
+
+async fn create_job(api: Api<DynamicObject>, job: k8s_openapi::serde_json::Value) -> String {
+    let job: DynamicObject = match k8s_openapi::serde_json::from_value(job) {
+        Ok(job) => job,
+        Err(e) => return format!("create failed: {e}"),
+    };
+    let name = job.name_any();
+    match api.create(&PostParams::default(), &job).await {
+        Ok(_) => format!("job {name} created"),
+        Err(e) => format!("{name}: create failed: {e}"),
+    }
+}
+
 /// A popup that grabs all keys until closed.
 enum Modal {
-    Quit(usize), // live port forwards that quitting would stop
+    Quit {
+        forwards: usize,  // live port forwards that quitting would stop
+        ops: Vec<String>, // cluster changes it would cut off half done
+    },
     Delete {
         names: Vec<String>, // list keys
         kind: String,
@@ -2103,6 +2150,11 @@ enum Modal {
         key: String,
         yes: bool,
     },
+    Trigger {
+        key: String,
+        yes: bool,
+    }, // run a CronJob now
+    Notice(String), // stays until dismissed
     Contexts {
         query: String,
         sel: usize,
@@ -2128,15 +2180,8 @@ fn open_generic(
     sort: state::Sort,
 ) -> generic_view::GenericView {
     let loading = activity.start(format!("loading {}", info.name));
-    let view = generic_view::GenericView::open(rt, client, info, scope, sort, loading);
-    let (store, tx) = (view.store().clone(), tx.clone());
-    rt.spawn(async move {
-        let _ = store.wait_until_ready().await;
-        let _ = tx.send(Done {
-            id: loading,
-            message: None,
-        });
-    });
+    let mut view = generic_view::GenericView::open(rt, client, info, scope, sort, loading);
+    stop_spinner_when_settled(rt, tx, &mut view.watch, loading);
     view
 }
 
@@ -2184,6 +2229,43 @@ fn open_shell(
     if let Err(e) = shell::open(terminal, &target) {
         *message = format!("shell failed: {e}");
     }
+}
+
+/// A yes/no popup.
+fn render_confirm(frame: &mut Frame, title: &str, question: String, note: &str, yes: bool) {
+    let area = frame
+        .area()
+        .centered(Constraint::Percentage(55), Constraint::Length(6));
+    frame.render_widget(Clear, area);
+    let button = |label: &str, focused: bool| {
+        let style = if focused {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        };
+        Span::styled(format!(" {label} "), style)
+    };
+    let text = vec![
+        Line::from(question),
+        Line::from(Span::styled(
+            note.to_string(),
+            Style::new().fg(crate::theme::DIM),
+        )),
+        Line::raw(""),
+        Line::from(vec![
+            button("Yes", yes),
+            Span::raw("   "),
+            button("No", !yes),
+        ]),
+    ];
+    frame.render_widget(
+        Paragraph::new(text).centered().block(
+            Block::bordered()
+                .border_style(Style::new().fg(Color::Yellow))
+                .title(title.to_string()),
+        ),
+        area,
+    );
 }
 
 fn render_modal(
@@ -2501,18 +2583,26 @@ fn render_modal(
             );
             frame.set_cursor_position((area.x + 1 + 10 + input.chars().count() as u16, area.y + 3));
         }
-        Modal::Quit(n) => {
-            let area = frame
-                .area()
-                .centered(Constraint::Percentage(50), Constraint::Length(5));
+        Modal::Quit { forwards, ops } => {
+            let mut text = Vec::new();
+            if !ops.is_empty() {
+                text.push(Line::from("Still running, would stop half done:"));
+                text.extend(ops.iter().take(4).map(|o| Line::from(format!("  {o}"))));
+                if ops.len() > 4 {
+                    text.push(Line::from(format!("  +{} more", ops.len() - 4)));
+                }
+            }
+            if *forwards > 0 {
+                text.push(Line::from(format!(
+                    "{forwards} port forward{} running.",
+                    if *forwards == 1 { "" } else { "s" }
+                )));
+            }
+            let area = frame.area().centered(
+                Constraint::Percentage(60),
+                Constraint::Length(text.len() as u16 + 2),
+            );
             frame.render_widget(Clear, area);
-            let text = vec![
-                Line::from(format!(
-                    "{n} port forward{} running.",
-                    if *n == 1 { "" } else { "s" }
-                )),
-                Line::from("Quitting stops them."),
-            ];
             frame.render_widget(
                 Paragraph::new(text).centered().block(
                     Block::bordered()
@@ -2557,41 +2647,37 @@ fn render_modal(
                 area,
             );
         }
-        Modal::ArgoSync { key, yes } => {
+        Modal::ArgoSync { key, yes } => render_confirm(
+            frame,
+            " Sync (y/n, Enter) ",
+            format!("Sync Application \"{key}\"?"),
+            "applies the target revision to the cluster",
+            *yes,
+        ),
+        Modal::Notice(text) => {
+            let text = sanitize::clean(&tidy_error(text));
+            let width = (frame.area().width * 8 / 10).max(20);
+            // rows the wrapped text needs, one spare for breaks at word boundaries, two for the border
+            let rows = text.chars().count() as u16 / width.saturating_sub(2) + 4;
+            let paragraph = Paragraph::new(text).wrap(Wrap { trim: false }).block(
+                Block::bordered()
+                    .border_style(Style::new().fg(Color::Red))
+                    .title(" Edit not saved (Enter, Esc) "),
+            );
+            let height = rows.min(frame.area().height);
             let area = frame
                 .area()
-                .centered(Constraint::Percentage(55), Constraint::Length(6));
+                .centered(Constraint::Length(width), Constraint::Length(height));
             frame.render_widget(Clear, area);
-            let button = |label: &str, focused: bool| {
-                let style = if focused {
-                    Style::new().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::new()
-                };
-                Span::styled(format!(" {label} "), style)
-            };
-            let text = vec![
-                Line::from(format!("Sync Application \"{key}\"?")),
-                Line::from(Span::styled(
-                    "applies the target revision to the cluster",
-                    Style::new().fg(crate::theme::DIM),
-                )),
-                Line::raw(""),
-                Line::from(vec![
-                    button("Yes", *yes),
-                    Span::raw("   "),
-                    button("No", !*yes),
-                ]),
-            ];
-            frame.render_widget(
-                Paragraph::new(text).centered().block(
-                    Block::bordered()
-                        .border_style(Style::new().fg(Color::Yellow))
-                        .title(" Sync (y/n, Enter) "),
-                ),
-                area,
-            );
+            frame.render_widget(paragraph, area);
         }
+        Modal::Trigger { key, yes } => render_confirm(
+            frame,
+            " Run now (y/n, Enter) ",
+            format!("Run CronJob \"{key}\" now?"),
+            "creates a Job from its template",
+            *yes,
+        ),
         Modal::Contexts {
             query,
             sel,
@@ -2653,10 +2739,14 @@ async fn delete_obj<K: Kind>(api: &Api<K>, name: &str) -> String {
     }
 }
 
-async fn replace_obj<K: Kind>(api: &Api<K>, name: &str, obj: &K) -> String {
+/// Save the edit kept in `file`; the file goes only once the cluster has it.
+async fn replace_obj<K: Kind>(api: &Api<K>, name: &str, obj: &K, file: &Path) -> String {
     match api.replace(name, &PostParams::default(), obj).await {
-        Ok(_) => format!("{name} updated"),
-        Err(e) => format!("update failed: {e}"),
+        Ok(_) => {
+            let _ = std::fs::remove_file(file);
+            format!("{name} updated")
+        }
+        Err(e) => format!("update failed, {KEPT}{}: {e}", file.display()),
     }
 }
 
@@ -2676,26 +2766,92 @@ struct Done {
 }
 
 /// Operations currently in flight; the newest label is shown in the corner.
+#[derive(Default)]
 struct Activity {
-    items: Vec<(u64, String)>,
+    items: Vec<InFlight>,
     next: u64,
+    ops_started: u64, // counts `start_op`, so the loop can drop a message that would hide its spinner
+}
+
+struct InFlight {
+    id: u64,
+    label: String,
+    mutates: bool, // changes the cluster: quitting would cut it off half done
+}
+
+/// Marks the messages that name a kept edit file.
+const KEPT: &str = "your edit is in ";
+
+/// The channel and the list of what is running.
+struct Ops {
+    tx: Sender<Done>,
+    rx: mpsc::Receiver<Done>,
+    activity: Activity,
+    notices: Vec<String>, // to show in a popup as soon as no other one is open
+}
+
+impl Ops {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            activity: Activity::default(),
+            notices: Vec::new(),
+        }
+    }
+}
+
+fn stop_spinner_when_settled(
+    rt: &tokio::runtime::Handle,
+    tx: &Sender<Done>,
+    watch: &mut watch::Watch,
+    id: u64,
+) {
+    let (settled, tx) = (watch.settled(), tx.clone());
+    rt.spawn(async move {
+        if let Some(settled) = settled {
+            let _ = settled.await; // Err: the watch was closed first. Either way, stop the spinner.
+        }
+        let _ = tx.send(Done { id, message: None });
+    });
 }
 
 impl Activity {
     fn start(&mut self, label: String) -> u64 {
         self.next += 1;
-        self.items.push((self.next, label));
+        self.items.push(InFlight {
+            id: self.next,
+            label,
+            mutates: false,
+        });
         self.next
     }
 
+    /// `start` for something that changes the cluster.
+    fn start_op(&mut self, label: String) -> u64 {
+        let id = self.start(label);
+        if let Some(op) = self.items.last_mut() {
+            op.mutates = true;
+        }
+        self.ops_started += 1;
+        id
+    }
+
+    /// Labels of the running operations that change the cluster.
+    fn mutating(&self) -> Vec<String> {
+        let ops = self.items.iter().filter(|a| a.mutates);
+        ops.map(|a| a.label.clone()).collect()
+    }
+
     fn finish(&mut self, id: u64) {
-        self.items.retain(|(i, _)| *i != id);
+        self.items.retain(|a| a.id != id);
     }
 
     /// "[=   ] deleting foo +1" while busy, else None. `tick` advances the animation.
     fn status(&self, tick: usize) -> Option<String> {
         const BAR: [&str; 6] = ["[=   ]", "[ =  ]", "[  = ]", "[   =]", "[  = ]", "[ =  ]"];
-        let (_, label) = self.items.last()?;
+        let label = &self.items.last()?.label;
         let more = if self.items.len() > 1 {
             format!(" +{}", self.items.len() - 1)
         } else {
@@ -2722,7 +2878,7 @@ fn spawn_op(
         });
         return;
     }
-    let id = activity.start(label);
+    let id = activity.start_op(label);
     let tx = tx.clone();
     rt.spawn(async move {
         let message = fut.await;
@@ -2743,11 +2899,12 @@ fn copy(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> anyhow::Resul
 }
 
 /// Open the object as YAML in $EDITOR and parse the result.
-/// Returns the edited object, or None when nothing changed.
+/// Returns the edited object and the file holding it, or None when nothing changed.
+/// A file with changes is never deleted here: on any failure the error says where it is.
 fn edit_obj<K: Kind>(
     terminal: &mut DefaultTerminal,
     obj: &K,
-) -> anyhow::Result<Option<(String, K)>> {
+) -> anyhow::Result<Option<(String, K, PathBuf)>> {
     let name = obj.name_any();
     let mut copy = obj.clone();
     copy.meta_mut().managed_fields = None; // noise, kubectl hides it too
@@ -2788,16 +2945,30 @@ fn edit_obj<K: Kind>(
             return Err(e.into());
         }
     };
-    let after = std::fs::read_to_string(&path);
-    let _ = std::fs::remove_file(&path);
-    if !status.success() {
-        anyhow::bail!("editor exited with {status}");
+    let failed = (!status.success()).then(|| format!("editor exited with {status}"));
+    Ok(edited(&path, &before, failed)?.map(|obj| (name, obj, path)))
+}
+
+/// What the editor left behind. An unchanged file is removed, a changed one stays on disk.
+fn edited<K: DeserializeOwned>(
+    path: &Path,
+    before: &str,
+    failed: Option<String>,
+) -> anyhow::Result<Option<K>> {
+    let after = std::fs::read_to_string(path);
+    if after.as_ref().is_ok_and(|a| a == before) {
+        let _ = std::fs::remove_file(path);
+        return match failed {
+            Some(why) => Err(anyhow::anyhow!(why)),
+            None => Ok(None),
+        };
     }
-    let after = after?;
-    if after == before {
-        return Ok(None);
+    let kept = format!("{KEPT}{}", path.display());
+    let after = after.context(kept.clone())?;
+    if let Some(why) = failed {
+        anyhow::bail!("{kept}: {why}");
     }
-    Ok(Some((name, serde_yaml_ng::from_str(&after)?)))
+    serde_yaml_ng::from_str(&after).map(Some).context(kept)
 }
 
 /// Edit `name` from `store` in $EDITOR, then save it in the background.
@@ -2815,12 +2986,17 @@ fn edit_flow<K: Kind>(
     let Some(obj) = find_in(store, name) else {
         return;
     };
+    if readonly() {
+        // before the editor: spawn_op would only refuse after the user has done the work
+        *message = format!("read-only mode: not done: editing {name}");
+        return;
+    }
     match edit_obj(terminal, &*obj) {
-        Ok(Some((name, edited))) => {
+        Ok(Some((name, edited, file))) => {
             let api = api.clone();
             let label = format!("updating {name}");
             spawn_op(rt, tx, activity, label, async move {
-                replace_obj(&api, &name, &edited).await
+                replace_obj(&api, &name, &edited, &file).await
             });
         }
         Ok(None) => *message = "no changes".into(),
@@ -3168,8 +3344,8 @@ fn render_list(
         .block(block)
         .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
     frame.render_stateful_widget(table, area, &mut list.table);
-    // while the first list is still coming the spinner already says so
-    if visible.is_empty() && !status.contains("loading") {
+    // without a full list, "nothing here" would be a guess: the status line says why
+    if visible.is_empty() && !list.waiting {
         let text = if list.query.is_empty() {
             "nothing here - Ctrl+n changes namespace".to_string()
         } else {
@@ -3249,6 +3425,8 @@ fn render_too_small(frame: &mut Frame, area: Rect) {
 fn run_app(
     terminal: &mut DefaultTerminal,
     store: &Store<Namespace>,
+    ns_watch: &mut watch::Watch,
+    ops: &mut Ops,
     api: &Api<Namespace>,
     client: &Client,
     rt: &tokio::runtime::Handle,
@@ -3256,31 +3434,27 @@ fn run_app(
     mut state: state::State,
     state_path: Option<&std::path::Path>,
     notice: String,
-    resource_types: &OnceLock<Vec<resources::ResourceInfo>>,
+    resource_types: &Arc<resources::Catalog>,
 ) -> std::io::Result<Exit> {
     let matcher = SkimMatcherV2::default();
-    let builtin_types = resources::builtin(); // until discovery answers
     // lists[0] is namespaces; a pod level pushes a second one and pops it on the way back.
     let mut lists = vec![ListView::sorted(state.sort.namespaces)];
     let mut pods: Option<PodLevel> = None;
     let mut typing = false; // true while the search popup is open
     let mut viewing: Option<String> = None; // object shown in the details view (of the active level)
-    let (tx, rx) = mpsc::channel::<Done>();
-    let mut activity = Activity {
-        items: vec![(0, "loading namespaces".into())],
-        next: 0,
-    };
-    {
-        // id 0: the informer's first full list has arrived
-        let (store, tx) = (store.clone(), tx.clone());
-        rt.spawn(async move {
-            let _ = store.wait_until_ready().await;
-            let _ = tx.send(Done {
-                id: 0,
-                message: None,
-            });
-        });
+    let Ops {
+        tx,
+        rx,
+        activity,
+        notices,
+    } = ops;
+    // Spinners of the previous session are gone with it; operations are still running.
+    activity.items.retain(|a| a.mutates);
+    if !ns_watch.listed() {
+        let loading = activity.start("loading namespaces".into());
+        stop_spinner_when_settled(rt, tx, ns_watch, loading);
     }
+    let mut ops_seen = activity.ops_started;
     let started = Instant::now();
     let mut modal: Option<Modal> = None; // delete/new/help popup, when open
     let mut container_sel = TableState::default(); // selected row of the details Containers table
@@ -3291,13 +3465,18 @@ fn run_app(
     let mut dashboard: Option<dashboard::Dashboard> = None; // the start screen
     let mut helm: Option<helm::HelmView> = None; // Helm release list
     let mut forwards: Vec<port_forward::Forward> = Vec::new(); // live port forwards
-    // Leave the app, but ask first while port forwards are running: quitting stops them.
+    // Leave the app, but ask first while quitting would cut something off.
     macro_rules! quit {
         () => {{
-            if forwards.is_empty() || matches!(modal, Some(Modal::Quit(_))) {
+            let ops = activity.mutating();
+            if (forwards.is_empty() && ops.is_empty()) || matches!(modal, Some(Modal::Quit { .. }))
+            {
                 return Ok(Exit::Quit);
             }
-            modal = Some(Modal::Quit(forwards.len()));
+            modal = Some(Modal::Quit {
+                forwards: forwards.len(),
+                ops,
+            });
             continue;
         }};
     }
@@ -3328,8 +3507,8 @@ fn run_app(
                 pods = Some(open_pods(
                     client,
                     rt,
-                    &tx,
-                    &mut activity,
+                    tx,
+                    activity,
                     state.namespace.clone(),
                     None,
                 ));
@@ -3343,8 +3522,8 @@ fn run_app(
                 generic = Some(open_generic(
                     client,
                     rt,
-                    &tx,
-                    &mut activity,
+                    tx,
+                    activity,
                     remembered,
                     state.namespace.clone(),
                     state.sort.resource,
@@ -3354,26 +3533,54 @@ fn run_app(
     }
 
     loop {
+        if activity.ops_started != ops_seen {
+            ops_seen = activity.ops_started;
+            message.clear(); // the new operation's spinner matters more than an old result
+        }
         while let Ok(done) = rx.try_recv() {
             activity.finish(done.id);
-            if let Some(m) = done.message {
-                message = m;
+            match done.message {
+                Some(m) if m.contains(KEPT) => notices.push(m),
+                Some(m) => message = m,
+                None => {}
             }
+        }
+        if message.contains(KEPT) {
+            notices.push(std::mem::take(&mut message)); // too long to read on the status line
+        }
+        if modal.is_none() {
+            modal = notices.pop().map(Modal::Notice);
         }
         // Busy status wins over the last message; tick moves every 120ms.
         let tick = (started.elapsed().as_millis() / 120) as usize;
         let busy = activity.status(tick);
         let animating = busy.is_some();
-        // A message lives for a few seconds, errors longer; the clock stands still while a busy
-        // status hides it, so it is not gone before it was ever shown.
-        if busy.is_some() || message != message_seen {
+        // A message lives for a few seconds, errors longer.
+        if message != message_seen {
             message_seen.clone_from(&message);
             message_at = Instant::now();
         } else if !message.is_empty() && message_at.elapsed() > notice_ttl(&message) {
             message.clear();
             message_seen.clear();
         }
-        let status = busy.unwrap_or_else(|| sanitize::clean(&tidy_error(&message)));
+        // A fresh result first, then what is running, then what is wrong with the list on screen.
+        let watched = match (&generic, &pods) {
+            _ if dashboard.is_some() || helm.is_some() || pf_pane.is_some() => None,
+            (Some(g), _) => Some(&g.watch),
+            (None, Some(p)) => Some(&p.watch),
+            (None, None) => Some(&*ns_watch),
+        };
+        let listed = watched.is_none_or(watch::Watch::listed);
+        let status = if !message.is_empty() {
+            sanitize::clean(&tidy_error(&message))
+        } else if let Some(busy) = busy {
+            busy
+        } else {
+            watched
+                .and_then(watch::Watch::error)
+                .map(|e| sanitize::clean(&tidy_error(&format!("watch error: {e}"))))
+                .unwrap_or_default()
+        };
         let in_pods = pods.is_some();
 
         // Mirror what is on screen into `state`; write the file only when something changed.
@@ -3454,12 +3661,13 @@ fn run_app(
             }
             _ => vec![],
         };
+        if matches!(modal, Some(Modal::Command { .. })) {
+            resource_types.refresh(rt, client);
+        }
         let res_matches: Vec<resources::ResourceInfo> = match &modal {
-            Some(Modal::Command { query, .. }) => resources::matches(
-                resource_types.get().unwrap_or(&builtin_types),
-                query,
-                &matcher,
-            ),
+            Some(Modal::Command { query, .. }) => {
+                resources::matches(&resource_types.get(), query, &matcher)
+            }
             _ => vec![],
         };
         if let Some(g) = &mut generic {
@@ -3471,6 +3679,7 @@ fn run_app(
             };
         }
         let list = lists.last_mut().unwrap();
+        list.waiting = !listed;
         list.prune(&items);
         let visible = visible_items(&items, list, &matcher);
         let selected = list
@@ -3663,19 +3872,19 @@ fn run_app(
                             match &pods {
                                 _ if generic.is_some() => {
                                     let api = generic.as_ref().unwrap().api_for(name);
-                                    spawn_op(rt, &tx, &mut activity, label, async move {
+                                    spawn_op(rt, tx, activity, label, async move {
                                         delete_obj(&api, &real).await
                                     });
                                 }
                                 Some(p) => {
                                     let api = p.api_for(name);
-                                    spawn_op(rt, &tx, &mut activity, label, async move {
+                                    spawn_op(rt, tx, activity, label, async move {
                                         delete_obj(&api, &real).await
                                     });
                                 }
                                 None => {
                                     let (api, name) = (api.clone(), name.clone());
-                                    spawn_op(rt, &tx, &mut activity, label, async move {
+                                    spawn_op(rt, tx, activity, label, async move {
                                         delete_obj(&api, &name).await
                                     });
                                 }
@@ -3715,15 +3924,15 @@ fn run_app(
                                     k.rsplit('/').next().unwrap_or(&k).to_string(),
                                 );
                                 let done = format!("{real} scaled to {n}");
-                                spawn_op(
-                                    rt,
-                                    &tx,
-                                    &mut activity,
-                                    format!("scaling {real}"),
-                                    async move {
-                                        patch_message(api, real, k8s_openapi::serde_json::json!({"spec": {"replicas": n}}), done).await
-                                    },
-                                );
+                                spawn_op(rt, tx, activity, format!("scaling {real}"), async move {
+                                    patch_message(
+                                        api,
+                                        real,
+                                        k8s_openapi::serde_json::json!({"spec": {"replicas": n}}),
+                                        done,
+                                    )
+                                    .await
+                                });
                                 None
                             }
                             _ => Some(Modal::Scale {
@@ -3772,10 +3981,10 @@ fn run_app(
                         }),
                     }
                 }
-                Modal::Quit(n) => match key.code {
+                Modal::Quit { forwards, ops } => match key.code {
                     KeyCode::Char('y') => return Ok(Exit::Quit),
                     KeyCode::Char('n') | KeyCode::Esc | KeyCode::Enter => None,
-                    _ => Some(Modal::Quit(n)),
+                    _ => Some(Modal::Quit { forwards, ops }),
                 },
                 Modal::Restart {
                     key: k,
@@ -3792,13 +4001,9 @@ fn run_app(
                             // what `kubectl rollout restart` does: a new annotation changes the template, so the controller rolls the pods
                             let patch = k8s_openapi::serde_json::json!({"spec": {"template": {"metadata": {"annotations": {"kubectl.kubernetes.io/restartedAt": stamp}}}}});
                             let done = format!("{real} restarting");
-                            spawn_op(
-                                rt,
-                                &tx,
-                                &mut activity,
-                                format!("restarting {real}"),
-                                async move { patch_message(api, real, patch, done).await },
-                            );
+                            spawn_op(rt, tx, activity, format!("restarting {real}"), async move {
+                                patch_message(api, real, patch, done).await
+                            });
                         }
                         None
                     }
@@ -3826,8 +4031,8 @@ fn run_app(
                                     let done = format!("{real} sync started");
                                     spawn_op(
                                         rt,
-                                        &tx,
-                                        &mut activity,
+                                        tx,
+                                        activity,
                                         format!("syncing {real}"),
                                         async move { patch_message(api, real, patch, done).await },
                                     );
@@ -3843,6 +4048,35 @@ fn run_app(
                         Some(Modal::ArgoSync { key: k, yes: !yes })
                     }
                     _ => Some(Modal::ArgoSync { key: k, yes }),
+                },
+                Modal::Notice(text) => match key.code {
+                    KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => None,
+                    _ => Some(Modal::Notice(text)),
+                },
+                Modal::Trigger { key: k, yes } => match key.code {
+                    code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
+                        let seconds = jiff::Timestamp::now().as_second().unsigned_abs();
+                        if let Some(g) = &generic
+                            && let Some(cj) = find_in(g.store(), &k)
+                        {
+                            match batch_panes::manual_job(&cj, seconds) {
+                                Ok(job) => {
+                                    let ns = cj.namespace().unwrap_or_default();
+                                    let api = jobs_api(client, &ns);
+                                    let name = job["metadata"]["name"].as_str().unwrap_or_default();
+                                    let label = format!("creating job {name}");
+                                    spawn_op(rt, tx, activity, label, create_job(api, job));
+                                }
+                                Err(e) => message = format!("{k}: {e}"),
+                            }
+                        }
+                        None
+                    }
+                    KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => None,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l') => {
+                        Some(Modal::Trigger { key: k, yes: !yes })
+                    }
+                    _ => Some(Modal::Trigger { key: k, yes }),
                 },
                 Modal::Contexts {
                     mut query,
@@ -3977,8 +4211,8 @@ fn run_app(
                                     generic = Some(open_generic(
                                         client,
                                         rt,
-                                        &tx,
-                                        &mut activity,
+                                        tx,
+                                        activity,
                                         info,
                                         scope,
                                         state.sort.resource,
@@ -3987,14 +4221,7 @@ fn run_app(
                                     if let Some(old) = pods.take() {
                                         activity.finish(old.loading); // dropping `old` aborts its watchers
                                     }
-                                    pods = Some(open_pods(
-                                        client,
-                                        rt,
-                                        &tx,
-                                        &mut activity,
-                                        scope,
-                                        None,
-                                    ));
+                                    pods = Some(open_pods(client, rt, tx, activity, scope, None));
                                     *lists.last_mut().unwrap() =
                                         ListView::sorted(state.sort.resource);
                                     viewing = None;
@@ -4081,13 +4308,7 @@ fn run_app(
                     }
                     if run {
                         let (client, label) = (client.clone(), format!("draining {node}"));
-                        spawn_op(
-                            rt,
-                            &tx,
-                            &mut activity,
-                            label,
-                            drain::drain(client, node, opts),
-                        );
+                        spawn_op(rt, tx, activity, label, drain::drain(client, node, opts));
                         None
                     } else if close {
                         None
@@ -4133,14 +4354,14 @@ fn run_app(
                                     }
                                     match r.target() {
                                         resources::Target::Pods => {
+                                            // a node's or workload's pods are not "the pods"
+                                            if let Some(p) = pods.take_if(|p| p.filter.is_some()) {
+                                                activity.finish(p.loading);
+                                                lists.pop();
+                                            }
                                             if pods.is_none() {
                                                 pods = Some(open_pods(
-                                                    client,
-                                                    rt,
-                                                    &tx,
-                                                    &mut activity,
-                                                    scope,
-                                                    None,
+                                                    client, rt, tx, activity, scope, None,
                                                 ));
                                                 lists.push(ListView::sorted(state.sort.resource));
                                             }
@@ -4177,8 +4398,8 @@ fn run_app(
                                             generic = Some(open_generic(
                                                 client,
                                                 rt,
-                                                &tx,
-                                                &mut activity,
+                                                tx,
+                                                activity,
                                                 r.clone(),
                                                 scope,
                                                 state.sort.resource,
@@ -4250,7 +4471,7 @@ fn run_app(
                     KeyCode::Enter if !input.is_empty() => {
                         let api = api.clone();
                         let label = format!("creating {input}");
-                        spawn_op(rt, &tx, &mut activity, label, async move {
+                        spawn_op(rt, tx, activity, label, async move {
                             create_ns(&api, &input).await
                         });
                         None
@@ -4269,7 +4490,10 @@ fn run_app(
             };
             continue;
         }
-        if ctrl && key.code == KeyCode::Char('x') && !typing {
+        let typing_anywhere = typing
+            || generic.as_ref().is_some_and(|g| g.typing)
+            || logs.as_ref().is_some_and(log_view::LogView::typing);
+        if ctrl && key.code == KeyCode::Char('x') && !typing_anywhere {
             modal = Some(Modal::Contexts {
                 query: String::new(),
                 sel: 0,
@@ -4278,7 +4502,7 @@ fn run_app(
             });
             continue;
         }
-        if key.code == KeyCode::Char('?') && !typing {
+        if key.code == KeyCode::Char('?') && !typing_anywhere {
             modal = Some(Modal::Help(hints));
             continue;
         }
@@ -4403,14 +4627,14 @@ fn run_app(
                     generic = parked.pop(); // one level up, when this list was a drill-down
                 }
                 Some(generic_view::Action::Open { targets, path }) => {
-                    let types = resource_types.get().unwrap_or(&builtin_types);
+                    let types = resource_types.get();
                     let found = targets
                         .into_iter()
-                        .find_map(|t| Some((resources::find(types, t.group, t.plural)?, t.keep)));
+                        .find_map(|t| Some((resources::find(&types, t.group, t.plural)?, t.keep)));
                     match found {
                         Some((info, keep)) => {
                             parked.extend(generic.take());
-                            let mut view = open_generic(client, rt, &tx, &mut activity, info, None, state.sort.resource);
+                            let mut view = open_generic(client, rt, tx, activity, info, None, state.sort.resource);
                             view.filter = Some(generic_view::Filter { crumbs: path, keep });
                             generic = Some(view);
                         }
@@ -4459,7 +4683,7 @@ fn run_app(
                 Some(generic_view::Action::Cordon(nodes)) => {
                     for node in nodes {
                         let (client, label) = (client.clone(), format!("cordoning {node}"));
-                        spawn_op(rt, &tx, &mut activity, label, async move {
+                        spawn_op(rt, tx, activity, label, async move {
                             drain::cordon_message(&client, &node, true).await
                         });
                     }
@@ -4467,7 +4691,7 @@ fn run_app(
                 Some(generic_view::Action::Uncordon(nodes)) => {
                     for node in nodes {
                         let (client, label) = (client.clone(), format!("uncordoning {node}"));
-                        spawn_op(rt, &tx, &mut activity, label, async move {
+                        spawn_op(rt, tx, activity, label, async move {
                             drain::cordon_message(&client, &node, false).await
                         });
                     }
@@ -4487,14 +4711,7 @@ fn run_app(
                         activity.finish(old.loading);
                         lists.pop();
                     }
-                    pods = Some(open_pods(
-                        client,
-                        rt,
-                        &tx,
-                        &mut activity,
-                        scope,
-                        Some(filter),
-                    ));
+                    pods = Some(open_pods(client, rt, tx, activity, scope, Some(filter)));
                     lists.push(ListView::sorted(state.sort.resource));
                 }
                 Some(generic_view::Action::PickNamespace) => {
@@ -4536,6 +4753,27 @@ fn run_app(
                         yes: false,
                     })
                 }
+                Some(generic_view::Action::Trigger(key)) => {
+                    modal = Some(Modal::Trigger { key, yes: false });
+                }
+                Some(generic_view::Action::Suspend(key)) => {
+                    if let Some(g) = &generic
+                        && let Some(cj) = find_in(g.store(), &key)
+                    {
+                        let suspend = cj.data["spec"]["suspend"] != true;
+                        let (api, real) = (g.api_for(&key), cj.name_any());
+                        let patch = k8s_openapi::serde_json::json!({"spec": {"suspend": suspend}});
+                        let (verb, done) = if suspend {
+                            ("suspending", "suspended")
+                        } else {
+                            ("resuming", "resumed")
+                        };
+                        let done = format!("{real} {done}");
+                        spawn_op(rt, tx, activity, format!("{verb} {real}"), async move {
+                            patch_message(api, real, patch, done).await
+                        });
+                    }
+                }
                 Some(generic_view::Action::Argo(key, op)) => {
                     use generic_view::ArgoOp;
                     let real = key.rsplit('/').next().unwrap_or(&key).to_string();
@@ -4555,13 +4793,9 @@ fn run_app(
                             Ok((patch, msg)) => {
                                 let api = g.api_for(&key);
                                 let done = format!("{real}: {msg}");
-                                spawn_op(
-                                    rt,
-                                    &tx,
-                                    &mut activity,
-                                    format!("argo {real}"),
-                                    async move { patch_message(api, real, patch, done).await },
-                                );
+                                spawn_op(rt, tx, activity, format!("argo {real}"), async move {
+                                    patch_message(api, real, patch, done).await
+                                });
                             }
                             Err(e) => message = format!("{real}: {e}"),
                         }
@@ -4579,8 +4813,8 @@ fn run_app(
                         edit_flow(
                             terminal,
                             rt,
-                            &tx,
-                            &mut activity,
+                            tx,
+                            activity,
                             &g.api_for(&name),
                             g.store(),
                             &name,
@@ -4819,7 +5053,7 @@ fn run_app(
             generic = parked.pop(); // back to the list we came from, if any
         }
         if let Some(ns) = enter_pods {
-            pods = Some(open_pods(client, rt, &tx, &mut activity, Some(ns), None));
+            pods = Some(open_pods(client, rt, tx, activity, Some(ns), None));
             lists.push(ListView::sorted(state.sort.resource));
         }
         if let Some(name) = yaml_target {
@@ -4840,23 +5074,14 @@ fn run_app(
                 Some(p) => edit_flow(
                     terminal,
                     rt,
-                    &tx,
-                    &mut activity,
+                    tx,
+                    activity,
                     &p.api_for(&name),
                     &p.store,
                     &name,
                     &mut message,
                 ),
-                None => edit_flow(
-                    terminal,
-                    rt,
-                    &tx,
-                    &mut activity,
-                    api,
-                    store,
-                    &name,
-                    &mut message,
-                ),
+                None => edit_flow(terminal, rt, tx, activity, api, store, &name, &mut message),
             }
         }
     }
@@ -5352,6 +5577,7 @@ mod tests {
 
     fn list(sort_col: Column, ascending: bool, query: &str) -> ListView {
         ListView {
+            waiting: false,
             table: TableState::default(),
             query: query.into(),
             sort_col,
@@ -5482,10 +5708,7 @@ mod tests {
             .build()
             .unwrap();
         let (tx, rx) = mpsc::channel();
-        let mut activity = Activity {
-            items: vec![],
-            next: 0,
-        };
+        let mut activity = Activity::default();
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = ran.clone();
         spawn_op(
@@ -5510,6 +5733,38 @@ mod tests {
             !ran.load(std::sync::atomic::Ordering::Relaxed),
             "the future must never run"
         );
+    }
+
+    #[test]
+    fn a_changed_edit_is_never_deleted() {
+        let path = std::env::temp_dir().join(format!("kolombo-test-{}", std::process::id()));
+        let run = |text: &str, failed: Option<&str>| {
+            std::fs::write(&path, text).unwrap();
+            edited::<BTreeMap<String, u8>>(&path, "a: 1\n", failed.map(str::to_string))
+        };
+        assert!(run("a: 1\n", None).unwrap().is_none() && !path.exists());
+        assert!(run("a: 1\n", Some("exit 1")).is_err() && !path.exists());
+        for (text, failed) in [("a: [\n", None), ("a: 2\n", Some("exit 1"))] {
+            let err = format!("{:#}", run(text, failed).unwrap_err());
+            assert!(
+                err.contains(&*path.to_string_lossy()) && path.exists(),
+                "{err}"
+            );
+        }
+        assert_eq!(run("a: 2\n", None).unwrap().unwrap()["a"], 2);
+        assert!(path.exists(), "kept until the save succeeds");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn only_cluster_changes_hold_up_quitting() {
+        let mut activity = Activity::default();
+        activity.start("loading pods".into());
+        assert!(activity.mutating().is_empty());
+        let id = activity.start_op("draining n1".into());
+        assert_eq!(activity.mutating(), ["draining n1"]);
+        activity.finish(id);
+        assert!(activity.mutating().is_empty());
     }
 
     #[test]

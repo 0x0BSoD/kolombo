@@ -4,6 +4,10 @@ use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::APIResourceList;
 use kube::Client;
 use serde::{Deserialize, Serialize};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -170,6 +174,68 @@ pub async fn discover(client: &Client) -> Vec<ResourceInfo> {
     out
 }
 
+const REFRESH_AFTER: Duration = Duration::from_secs(60);
+
+/// The types the cluster serves: built-ins until discovery answers, refreshed on demand so a CRD
+/// installed while we run shows up.
+#[derive(Default)]
+pub struct Catalog {
+    state: Mutex<CatalogState>,
+}
+
+#[derive(Default)]
+struct CatalogState {
+    found: Option<Arc<Vec<ResourceInfo>>>,
+    asked: Option<Instant>,
+}
+
+impl Catalog {
+    pub fn get(&self) -> Arc<Vec<ResourceInfo>> {
+        let found = self.state.lock().unwrap().found.clone();
+        found.unwrap_or_else(|| Arc::new(builtin()))
+    }
+
+    /// An empty answer is a failed discovery and never replaces a list.
+    fn store(&self, types: Vec<ResourceInfo>) -> bool {
+        let ok = !types.is_empty();
+        if ok {
+            self.state.lock().unwrap().found = Some(Arc::new(types));
+        }
+        ok
+    }
+
+    /// True at most once per `REFRESH_AFTER`, and only after a first answer: until then
+    /// `discover_first` is still retrying.
+    fn due(&self, now: Instant) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let due = s.found.is_some()
+            && s.asked
+                .is_none_or(|at| now.duration_since(at) >= REFRESH_AFTER);
+        if due {
+            s.asked = Some(now);
+        }
+        due
+    }
+
+    /// Discover until there is an answer.
+    pub async fn discover_first(&self, client: &Client) {
+        let mut wait = Duration::from_secs(5);
+        while !self.store(discover(client).await) {
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(REFRESH_AFTER);
+        }
+        self.state.lock().unwrap().asked = Some(Instant::now());
+    }
+
+    /// Discover again in the background if the list is old.
+    pub fn refresh(self: &Arc<Self>, rt: &tokio::runtime::Handle, client: &Client) {
+        if self.due(Instant::now()) {
+            let (catalog, client) = (self.clone(), client.clone());
+            rt.spawn(async move { catalog.store(discover(&client).await) });
+        }
+    }
+}
+
 /// The served type with this group and plural name (preferred version).
 pub fn find(all: &[ResourceInfo], group: &str, plural: &str) -> Option<ResourceInfo> {
     all.iter()
@@ -268,5 +334,17 @@ mod tests {
             res("widgets", "", &[], "Widget", "example.com").api_version(),
             "example.com/v1"
         );
+    }
+
+    #[test]
+    fn the_catalog_refreshes_and_never_loses_a_list() {
+        let catalog = Catalog::default();
+        let now = Instant::now();
+        assert!(!catalog.due(now), "the first discovery has its own loop");
+        assert!(!catalog.store(vec![]));
+        assert!(catalog.store(builtin().into_iter().take(1).collect()));
+        assert!(catalog.due(now) && !catalog.due(now));
+        assert!(catalog.due(now + REFRESH_AFTER));
+        assert!(!catalog.store(vec![]) && catalog.get().len() == 1);
     }
 }

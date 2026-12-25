@@ -39,7 +39,8 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   MachineHealthChecks, ClusterClasses, KubeadmControlPlanes and KubeadmConfigs, listed from the CRDs the
   cluster serves (any API version). `Enter` walks down: Cluster to its Machines, Machine to its Node,
   MachineDeployment to its MachineSets, MachineSet to its Machines, ClusterClass to the Clusters built from it.
-- **Jobs and CronJobs** (batch/v1): `Enter` on a CronJob lists its Jobs, on a Job its pods.
+- **Jobs and CronJobs** (batch/v1): `Enter` on a CronJob lists its Jobs, on a Job its pods. `t`
+  runs a CronJob now (asks first), `S` suspends or resumes it.
 - **Nodes** with gauges for CPU, memory and pod count, roles, version, IP and OS image.
   `Enter` shows the pods running on that node.
 - **Pod details**: containers with state and last termination, conditions, events, labels and
@@ -48,11 +49,13 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
 - **Logs** for one or all containers of a pod, merged by timestamp, with time ranges, autoscroll,
   wrapping and a bare fullscreen mode for copy and paste. `l` on a Deployment, StatefulSet,
   DaemonSet, ReplicaSet, Job, Service or NetworkPolicy merges the logs of all its pods; pods that
-  start later (a rollout) join automatically.
+  start later (a rollout) join automatically. `p` shows the previous (crashed) instance, `/` searches.
 - **Shell** (`Ctrl+s` on a pod or container): `bash`, or `sh` when the container has no `bash`. Runs
   `kubectl exec`; exit the shell to come back.
-- **YAML pane** with highlighting, folding, vim keys, visual selection and copy.
-- **Edit in `$EDITOR`**, delete with confirmation, create namespaces.
+- **YAML pane** with highlighting, folding, vim keys, visual selection and copy. On a Secret, `x` decodes
+  `data`; copying then puts the plain value on the clipboard.
+- **Edit in `$EDITOR`**, delete with confirmation, create namespaces. If an edit cannot be saved (bad YAML,
+  a conflict, a rejected field), the file is kept and the message says where it is.
 - **Cordon, uncordon and drain** (with the usual `kubectl drain` options).
 - **Search** (`/`: fuzzy on the name, substring on status, roles, IPs, hosts and other columns), sorting by name, status or age, and a namespace picker.
 - **Remembers** the open resource, namespace and sort order between runs.
@@ -107,11 +110,13 @@ Press `?` in any view for the keys of that view. The main ones:
 | `c` `u` `C` | Node: cordon, uncordon, drain (Shift+c opens the options) |
 | `Esc` | Back (namespace list → dashboard, dashboard: quit) |
 | `q` | Back one level, like `Esc`; on the dashboard and the namespace list it quits |
-| `Ctrl+c` | Quit from anywhere. Asks first while port forwards are running |
+| `Ctrl+c` | Quit from anywhere. Asks first while port forwards or changes to the cluster (a drain) are running |
 
 Log view: `1` `2` `3` show the last 1, 5 or 15 minutes, `0` shows everything (up to 20000 lines),
 `s` toggles autoscroll, `w` toggles wrapping, `f` toggles fullscreen without timestamps or
-container names, `h` `l` pan sideways when not wrapping.
+container names, `h` `l` pan sideways when not wrapping. `/` searches (ASCII case ignored) and shows only
+matching lines, `m` switches between matches and all lines, `n` `N` jump between matches, `Esc` clears.
+`p` switches to the previous instance of each container and back; time ranges do not apply there.
 
 YAML view: `Space` folds, `s` shows service fields (managed fields, UID and so on), `v` starts a
 selection, `y` copies the selection or line, `Y` copies everything.
@@ -145,6 +150,9 @@ Missing fields fall back to defaults and a damaged file is ignored, so it is saf
   clusters. It only runs while the node list is open.
 - The generic list shows only columns every object has (name, a guessed status, age, labels), not
   the per-type printer columns that `kubectl get` shows.
+- A kept edit file is mode `0600` in the temp directory. After a failed Secret edit it holds the secret; delete
+  it when you are done.
+- A drain or other change keeps running when you switch context, and stops half done if you quit.
 - Without RBAC permission to list a resource, the list stays empty and the status line shows the
   watch error.
 

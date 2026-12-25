@@ -84,7 +84,7 @@ fn parse(container: usize, raw: &str) -> LogLine {
             ts: t.as_nanosecond(),
             clock: t.strftime("%H:%M:%S").to_string(),
             container,
-            text: text.to_string(),
+            text: crate::sanitize::clean(text),
             note: false,
         },
         Err(_) => note_or_plain(container, raw, false),
@@ -97,7 +97,7 @@ fn note_or_plain(container: usize, text: &str, note: bool) -> LogLine {
         ts: now.as_nanosecond(),
         clock: now.strftime("%H:%M:%S").to_string(),
         container,
-        text: text.to_string(),
+        text: crate::sanitize::clean(text),
         note,
     }
 }
@@ -116,13 +116,15 @@ fn push(shared: &Mutex<Buf>, line: LogLine) {
 }
 
 /// Follow one container forever: reconnects after the stream ends or fails (restart, still
-/// starting), asking only for lines newer than the last one seen.
+/// starting), asking only for lines newer than the last one seen. With `previous`, read the log of
+/// the last terminated instance once instead.
 async fn follow(
     api: Api<Pod>,
     pod: String,
     container: String,
     index: usize,
     range: Range,
+    previous: bool,
     shared: Arc<Mutex<Buf>>,
 ) {
     let mut last: Option<i128> = None;
@@ -130,10 +132,13 @@ async fn follow(
     loop {
         let mut lp = LogParams {
             container: Some(container.clone()),
-            follow: true,
+            follow: !previous,
+            previous,
             timestamps: true,
             ..Default::default()
         };
+        // A dead instance may have stopped long before any time range, so take its tail.
+        let range = if previous { Range::All } else { range };
         match (last, range) {
             (Some(t), _) => lp.since_time = Timestamp::from_nanosecond(t + 1).ok(),
             (None, Range::Minutes(m)) => lp.since_seconds = Some(m * 60),
@@ -165,6 +170,9 @@ async fn follow(
                 }
             }
         }
+        if previous {
+            return; // that log is finished; there is nothing to wait for
+        }
         tokio::time::sleep(RETRY).await;
     }
 }
@@ -176,6 +184,7 @@ async fn supervise(
     scope: Option<String>,
     labels: String,
     range: Range,
+    previous: bool,
     shared: Arc<Mutex<Buf>>,
 ) {
     let pods: Api<Pod> = match &scope {
@@ -187,11 +196,13 @@ async fn supervise(
     let mut set = JoinSet::new();
     let mut running: HashMap<(String, String, String), AbortHandle> = HashMap::new();
     let mut last_note = String::new();
+    let mut capped = false;
     loop {
         match pods.list(&lp).await {
             Ok(list) => {
                 last_note.clear();
                 let mut alive = HashSet::new();
+                let was_capped = std::mem::take(&mut capped);
                 for pod in list.items {
                     let (ns, name) = (pod.namespace().unwrap_or_default(), pod.name_any());
                     let containers = crate::container_names(&pod);
@@ -204,10 +215,10 @@ async fn supervise(
                         }
                         if running.len() >= MAX_STREAMS {
                             let msg = format!("showing the first {MAX_STREAMS} containers only");
-                            if msg != last_note {
+                            if !was_capped && !capped {
                                 push(&shared, note_or_plain(NO_SOURCE, &msg, true));
-                                last_note = msg;
                             }
+                            capped = true;
                             continue;
                         }
                         let label = if many {
@@ -217,8 +228,15 @@ async fn supervise(
                         };
                         let index = register(&shared, &label);
                         let api = Api::namespaced(client.clone(), &ns);
-                        let handle =
-                            set.spawn(follow(api, name.clone(), c, index, range, shared.clone()));
+                        let handle = set.spawn(follow(
+                            api,
+                            name.clone(),
+                            c,
+                            index,
+                            range,
+                            previous,
+                            shared.clone(),
+                        ));
                         running.insert(key, handle);
                     }
                 }
@@ -266,6 +284,10 @@ pub struct LogView {
     follow: bool, // "autoscroll"
     wrap: bool,
     full: bool,     // bare text over the whole screen, for copy-paste
+    previous: bool, // the logs of the containers' last terminated instances
+    query: String,  // search text, matched ignoring ASCII case
+    typing: bool,   // the search text is being typed
+    only: bool,     // show matching lines only
     top: usize,     // first shown line while not following
     hscroll: usize, // columns skipped when not wrapping
     height: usize,  // body rows, learned at render time
@@ -311,6 +333,10 @@ impl LogView {
             follow: true,
             wrap: false,
             full: false,
+            previous: false,
+            query: String::new(),
+            typing: false,
+            only: true,
             top: 0,
             hscroll: 0,
             height: 1,
@@ -325,7 +351,7 @@ impl LogView {
         // A fresh buffer per start: a task that is aborted mid-poll can still write once more,
         // and it must write into the old one.
         self.shared = Arc::default();
-        let (range, shared) = (self.range, self.shared.clone());
+        let (range, previous, shared) = (self.range, self.previous, self.shared.clone());
         self.tasks = match &self.source {
             Source::Pod { api, containers } => {
                 // `title` may be a `namespace/name` list key; the API wants the bare name.
@@ -340,6 +366,7 @@ impl LogView {
                             c.clone(),
                             index,
                             range,
+                            previous,
                             shared.clone(),
                         );
                         self.rt.spawn(follower)
@@ -355,19 +382,29 @@ impl LogView {
                 scope.clone(),
                 labels.clone(),
                 range,
+                previous,
                 shared,
             ))],
         };
     }
 
     fn set_range(&mut self, range: Range) {
+        self.range = range;
+        self.follow = false; // choosing a range means "let me read it"
+        self.restart();
+    }
+
+    fn restart(&mut self) {
         for t in self.tasks.drain(..) {
             t.abort();
         }
-        self.range = range;
-        self.follow = false; // choosing a range means "let me read it"
         self.top = 0;
         self.start();
+    }
+
+    /// Keys are search text right now, not commands.
+    pub fn typing(&self) -> bool {
+        self.typing
     }
 
     pub fn is_full(&self) -> bool {
@@ -378,36 +415,96 @@ impl LogView {
         &self.title
     }
 
-    fn scroll_to(&mut self, to: usize, last: usize) {
+    /// Move by hand `count` lines down (or up), skipping lines the filter hides.
+    fn scroll(&mut self, down: bool, count: usize) {
         self.follow = false; // scrolling by hand always stops autoscroll
-        self.top = to.min(last);
+        let needle = self.filter();
+        let buf = self.shared.lock().unwrap();
+        for _ in 0..count {
+            match next_match(&buf.lines, self.top, down, &needle) {
+                Some(i) => self.top = i,
+                None => break,
+            }
+        }
+    }
+
+    /// What a line must contain to be shown: nothing unless a search is filtering.
+    fn filter(&self) -> String {
+        if self.only {
+            self.query.to_ascii_lowercase()
+        } else {
+            String::new()
+        }
+    }
+
+    /// `n` / `N`: the next or previous line that matches the search.
+    fn jump(&mut self, down: bool) {
+        if self.query.is_empty() {
+            return;
+        }
+        let needle = self.query.to_ascii_lowercase();
+        let buf = self.shared.lock().unwrap();
+        if let Some(i) = next_match(&buf.lines, self.top, down, &needle) {
+            self.top = i;
+            self.follow = false;
+        }
     }
 
     /// true = close the view.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
-        let n = self.shared.lock().unwrap().lines.len();
-        let last = n.saturating_sub(1);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.typing {
+            match key.code {
+                KeyCode::Char(c) if !ctrl => self.query.push(c),
+                KeyCode::Backspace => {
+                    self.query.pop();
+                }
+                KeyCode::Enter => self.typing = false,
+                KeyCode::Esc => {
+                    self.typing = false;
+                    self.query.clear();
+                }
+                _ => {}
+            }
+            return false;
+        }
         let half = (self.height / 2).max(1);
         match key.code {
-            KeyCode::Char('1') => self.set_range(Range::Minutes(1)),
-            KeyCode::Char('2') => self.set_range(Range::Minutes(5)),
-            KeyCode::Char('3') => self.set_range(Range::Minutes(15)),
-            KeyCode::Char('0') => self.set_range(Range::All),
+            KeyCode::Char('1') if !self.previous => self.set_range(Range::Minutes(1)),
+            KeyCode::Char('2') if !self.previous => self.set_range(Range::Minutes(5)),
+            KeyCode::Char('3') if !self.previous => self.set_range(Range::Minutes(15)),
+            KeyCode::Char('0') if !self.previous => self.set_range(Range::All),
+            KeyCode::Char('p') => {
+                self.previous = !self.previous;
+                self.follow = true;
+                self.restart();
+            }
+            KeyCode::Char('/') => {
+                self.query.clear();
+                self.typing = true;
+                self.full = false; // the search text is not drawn there
+            }
+            KeyCode::Char('n') => self.jump(true),
+            KeyCode::Char('N') => self.jump(false),
+            KeyCode::Char('m') => self.only = !self.only,
             KeyCode::Char('s') => self.follow = !self.follow,
             KeyCode::Char('f') => self.full = !self.full,
+            KeyCode::Esc if !self.query.is_empty() => self.query.clear(),
             KeyCode::Esc if self.full => self.full = false,
             KeyCode::Char('w') => {
                 self.wrap = !self.wrap;
                 self.hscroll = 0;
             }
-            KeyCode::Char('j') | KeyCode::Down => self.scroll_to(self.top + 1, last),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll_to(self.top.saturating_sub(1), last),
-            KeyCode::Char('d') if ctrl => self.scroll_to(self.top + half, last),
-            KeyCode::Char('u') if ctrl => self.scroll_to(self.top.saturating_sub(half), last),
-            KeyCode::PageDown => self.scroll_to(self.top + self.height, last),
-            KeyCode::PageUp => self.scroll_to(self.top.saturating_sub(self.height), last),
-            KeyCode::Char('g') => self.scroll_to(0, last),
+            KeyCode::Char('j') | KeyCode::Down => self.scroll(true, 1),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll(false, 1),
+            KeyCode::Char('d') if ctrl => self.scroll(true, half),
+            KeyCode::Char('u') if ctrl => self.scroll(false, half),
+            KeyCode::PageDown => self.scroll(true, self.height),
+            KeyCode::PageUp => self.scroll(false, self.height),
+            KeyCode::Char('g') => {
+                self.follow = false;
+                self.top = 0;
+            }
             KeyCode::Char('G') => self.follow = true,
             KeyCode::Char('l') | KeyCode::Right if !self.wrap => self.hscroll += 8,
             KeyCode::Char('h') | KeyCode::Left if !self.wrap => {
@@ -444,12 +541,25 @@ impl LogView {
         };
 
         let n = buf.lines.len();
+        let needle = self.query.to_ascii_lowercase();
+        let filter = if self.only { needle.as_str() } else { "" };
+        let show = |i: usize| {
+            let line = &buf.lines[i];
+            let mut rows = fmt.rows(line, &buf.names);
+            if !needle.is_empty() {
+                rows = rows.into_iter().map(|r| highlight(r, &needle)).collect();
+            }
+            rows
+        };
         let rows: Vec<Line> = if self.follow {
             // Walk back from the newest line until the screen is full.
             let (mut acc, mut count, mut i) = (Vec::new(), 0, n);
             while i > 0 && count < self.height {
                 i -= 1;
-                let r = fmt.rows(&buf.lines[i], &buf.names);
+                if !matches(&buf.lines[i], filter) {
+                    continue;
+                }
+                let r = show(i);
                 count += r.len();
                 acc.push(r);
             }
@@ -458,10 +568,12 @@ impl LogView {
             flat.drain(..flat.len().saturating_sub(self.height));
             flat
         } else {
-            self.top = self.top.min(n.saturating_sub(1));
+            self.top = snap(&buf.lines, self.top.min(n.saturating_sub(1)), filter);
             let (mut out, mut i) = (Vec::new(), self.top);
             while i < n && out.len() < self.height {
-                out.extend(fmt.rows(&buf.lines[i], &buf.names));
+                if matches(&buf.lines[i], filter) {
+                    out.extend(show(i));
+                }
                 i += 1;
             }
             out.truncate(self.height);
@@ -485,13 +597,17 @@ impl LogView {
                 },
             )
         };
-        let title = Line::from(vec![
-            Span::raw(" Logs "),
-            choice("1:1m", Range::Minutes(1)),
-            choice("2:5m", Range::Minutes(5)),
-            choice("3:15m", Range::Minutes(15)),
-            choice("0:all", Range::All),
-        ]);
+        let title = if self.previous {
+            Line::from(Span::styled(" Logs · previous instance ", on))
+        } else {
+            Line::from(vec![
+                Span::raw(" Logs "),
+                choice("1:1m", Range::Minutes(1)),
+                choice("2:5m", Range::Minutes(5)),
+                choice("3:15m", Range::Minutes(15)),
+                choice("0:all", Range::All),
+            ])
+        };
         let flag = |name: &str, on_: bool| {
             if on_ {
                 Span::styled(format!(" {name} ● "), Style::new().fg(Color::Green))
@@ -506,20 +622,78 @@ impl LogView {
         ])
         .right_aligned();
         let body = if rows.is_empty() {
-            vec![Line::styled("no lines in this range yet…", dim)]
+            let why = if n > 0 {
+                "no line matches the search - Esc clears it"
+            } else {
+                "no lines in this range yet…"
+            };
+            vec![Line::styled(why, dim)]
         } else {
             rows
+        };
+        let search = if self.typing {
+            format!(" /{}▏", self.query)
+        } else if self.query.is_empty() {
+            format!(" {message} ")
+        } else {
+            let mode = if self.only {
+                "matches only"
+            } else {
+                "all lines"
+            };
+            format!(" /{} · {mode} {message} ", self.query)
         };
         frame.render_widget(
             Paragraph::new(body).block(
                 Block::bordered()
                     .title(title)
                     .title(tags)
-                    .title_bottom(format!(" {message} ")),
+                    .title_bottom(search),
             ),
             area,
         );
     }
+}
+
+fn matches(line: &LogLine, needle: &str) -> bool {
+    needle.is_empty() || line.text.to_ascii_lowercase().contains(needle)
+}
+
+/// `top`, unless nothing from there on matches: then the nearest match above it.
+fn snap(lines: &VecDeque<LogLine>, top: usize, needle: &str) -> usize {
+    if lines.iter().skip(top).any(|l| matches(l, needle)) {
+        top
+    } else {
+        next_match(lines, top, false, needle).unwrap_or(top)
+    }
+}
+
+/// The nearest line after (or before) `from` that contains `needle`.
+fn next_match(lines: &VecDeque<LogLine>, from: usize, down: bool, needle: &str) -> Option<usize> {
+    let hit = |i: &usize| matches(&lines[*i], needle);
+    if down {
+        (from + 1..lines.len()).find(hit)
+    } else {
+        (0..from.min(lines.len())).rev().find(hit)
+    }
+}
+
+/// Reverse the matched parts of one screen row. A match cut by wrapping is not marked.
+fn highlight(line: Line<'static>, needle: &str) -> Line<'static> {
+    let mut spans = Vec::new();
+    for span in line.spans {
+        let text = span.content.into_owned();
+        let low = text.to_ascii_lowercase(); // same byte offsets as `text`
+        let mut at = 0;
+        for (i, m) in low.match_indices(needle) {
+            spans.push(Span::styled(text[at..i].to_string(), span.style));
+            let marked = span.style.add_modifier(Modifier::REVERSED);
+            at = i + m.len();
+            spans.push(Span::styled(text[i..at].to_string(), marked));
+        }
+        spans.push(Span::styled(text[at..].to_string(), span.style));
+    }
+    Line::from(spans)
 }
 
 /// How to turn one log line into screen rows.
@@ -542,7 +716,7 @@ impl Fmt {
 
     fn rows(&self, l: &LogLine, names: &[String]) -> Vec<Line<'static>> {
         let dim = Style::new().fg(crate::theme::DIM);
-        let text = crate::sanitize::clean(&l.text);
+        let text = l.text.as_str();
         let mut head = if self.bare {
             vec![]
         } else {
@@ -556,7 +730,7 @@ impl Fmt {
                 Style::new().fg(color),
             ));
         }
-        let style = text_style(&text, l.note);
+        let style = text_style(text, l.note);
         if !self.wrap {
             let shown: String = text.chars().skip(self.hscroll).collect();
             head.push(Span::styled(shown, style));
@@ -627,6 +801,31 @@ mod tests {
             .map(|l| l.text.clone())
             .collect();
         assert_eq!(texts, ["first", "second"]);
+    }
+
+    #[test]
+    fn search_finds_lines_and_marks_them() {
+        let lines: VecDeque<_> = ["ok", "Error: a", "ok", "error: b"]
+            .iter()
+            .map(|t| note_or_plain(0, t, false))
+            .collect();
+        assert_eq!(next_match(&lines, 0, true, "error"), Some(1));
+        assert_eq!(next_match(&lines, 1, true, "error"), Some(3));
+        assert_eq!(next_match(&lines, 3, false, "error"), Some(1));
+        assert_eq!(next_match(&lines, 1, false, "error"), None);
+        assert_eq!(next_match(&lines, 0, true, ""), Some(1));
+        assert_eq!(snap(&lines, 2, "error"), 2);
+        assert_eq!(snap(&lines, 2, "a"), 1);
+        let colored = parse(0, "2026-11-23T10:00:00Z level=\x1b[31merror\x1b[0m");
+        assert!(matches(&colored, "level=error"));
+        let marked = highlight(Line::from("an ERROR, é error"), "error");
+        let hits: Vec<_> = marked
+            .spans
+            .iter()
+            .filter(|s| s.style.add_modifier.contains(Modifier::REVERSED))
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(hits, ["ERROR", "error"]);
     }
 
     #[test]

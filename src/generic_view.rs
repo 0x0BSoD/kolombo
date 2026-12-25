@@ -3,22 +3,21 @@
 
 use crate::resources::ResourceInfo;
 use crate::{
-    ARGO_HINTS, ARGO_HINTS_NS, Details, GENERIC_DETAILS_HINTS, GENERIC_DETAILS_HINTS_NS,
-    GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS, HOP_HINTS_NS, Hints, Item, ListKind, ListView,
-    MetricsState, NODE_DETAILS_HINTS, NODE_HINTS, PodFilter, ROUTES_HINTS, ROUTES_HINTS_NS,
-    SCALE_HINTS, SCALE_HINTS_NS, SERVICE_HINTS, SERVICE_HINTS_NS, WORKLOAD_HINTS,
-    WORKLOAD_HINTS_NS, YAML_HINTS, created_secs, created_text, field, labels_of, render_details,
-    render_list, status_span, visible_items,
+    ARGO_HINTS, ARGO_HINTS_NS, CRONJOB_HINTS, CRONJOB_HINTS_NS, Details, GENERIC_DETAILS_HINTS,
+    GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS, HOP_HINTS_NS, Hints,
+    Item, ListKind, ListView, MetricsState, NODE_DETAILS_HINTS, NODE_HINTS, PodFilter,
+    ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS, SCALE_HINTS_NS, SECRET_YAML_HINTS, SERVICE_HINTS,
+    SERVICE_HINTS_NS, WORKLOAD_HINTS, WORKLOAD_HINTS_NS, YAML_HINTS, created_secs, created_text,
+    field, labels_of, render_details, render_list, status_span, visible_items, watch,
     yaml_view::{Outcome, YamlView},
 };
 use crate::{net_panes, nodes, panes};
-use futures::StreamExt;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use k8s_openapi::api::core::v1::Pod;
 use kube::{
     Api, Client, ResourceExt,
     core::{ApiResource, DynamicObject, GroupVersionKind},
-    runtime::{WatchStreamExt, reflector, reflector::Store, watcher},
+    runtime::{reflector, reflector::Store, watcher},
 };
 use ratatui::{
     Frame,
@@ -63,6 +62,8 @@ pub enum Action {
     Scale(String),        // list key: ask for a replica count
     Restart(String),      // list key: ask to roll the pods
     Argo(String, ArgoOp), // list key: refresh, sync or pause an Argo CD Application
+    Trigger(String),      // list key: ask to run a CronJob now
+    Suspend(String),      // list key: suspend or resume a CronJob
     Images {
         title: String,
         rows: Vec<(String, usize)>,
@@ -100,25 +101,23 @@ pub struct GenericView {
     client: Client,
     resource: ApiResource,
     store: Store<DynamicObject>,
-    task: JoinHandle<()>,
+    pub watch: watch::Watch,
     usage: Option<Arc<Mutex<MetricsState>>>, // live node usage, only for the node list
     usage_task: Option<JoinHandle<()>>,
     pods: Option<Store<Pod>>, // every pod of the cluster, only to count them per node
-    pods_task: Option<JoinHandle<()>>,
-    pub loading: u64,          // Activity id of the "loading" spinner
-    error: Arc<Mutex<String>>, // last watch error, shown in the status line
+    _pods_watch: Option<watch::Watch>,
+    pub loading: u64, // Activity id of the "loading" spinner
     pub list: ListView,
     viewing: Option<String>,
     yaml: Option<YamlView>,
-    typing: bool,
+    pub typing: bool,
     pub filter: Option<Filter>,     // set when this list is a drill-down
     pub forwarded: HashSet<String>, // list keys with a port forward, set by the main loop
 }
 
 impl Drop for GenericView {
     fn drop(&mut self) {
-        self.task.abort();
-        for t in self.usage_task.iter().chain(&self.pods_task) {
+        if let Some(t) = &self.usage_task {
             t.abort();
         }
     }
@@ -253,19 +252,7 @@ impl GenericView {
         };
         let writer = reflector::store::Writer::<DynamicObject>::new(resource.clone());
         let store = writer.as_reader();
-        let error: Arc<Mutex<String>> = Arc::default();
-        let stream = reflector(
-            writer,
-            watcher(api, watcher::Config::default()).modify(|o| o.metadata.managed_fields = None),
-        )
-        .default_backoff()
-        .applied_objects();
-        let err = error.clone();
-        let task = rt.spawn(stream.for_each(move |item| {
-            // Keep the newest watch error (RBAC, type without watch support) for the status line.
-            *err.lock().unwrap() = item.err().map(|e| e.to_string()).unwrap_or_default();
-            async {}
-        }));
+        let watch = watch::spawn(rt, api, watcher::Config::default(), writer);
         let usage = nodes::is_nodes(&info).then(Arc::<Mutex<MetricsState>>::default);
         let usage_task = usage.clone().map(|shared| {
             let client = client.clone();
@@ -281,16 +268,11 @@ impl GenericView {
                 }
             })
         });
-        let (pods, pods_task) = if nodes::is_nodes(&info) {
+        let (pods, pods_watch) = if nodes::is_nodes(&info) {
             let (store, writer) = reflector::store::<Pod>();
-            let stream = reflector(
-                writer,
-                watcher(Api::<Pod>::all(client.clone()), watcher::Config::default())
-                    .modify(|o| o.metadata.managed_fields = None),
-            )
-            .default_backoff()
-            .applied_objects();
-            (Some(store), Some(rt.spawn(stream.for_each(|_| async {}))))
+            let api = Api::<Pod>::all(client.clone());
+            let watch = watch::spawn(rt, api, watcher::Config::default(), writer);
+            (Some(store), Some(watch))
         } else {
             (None, None)
         };
@@ -300,13 +282,12 @@ impl GenericView {
             client: client.clone(),
             resource,
             store: store.clone(),
-            task,
+            watch,
             usage,
             usage_task,
             pods,
-            pods_task,
+            _pods_watch: pods_watch,
             loading,
-            error,
             list: ListView::sorted(sort),
             viewing: None,
             yaml: None,
@@ -402,11 +383,19 @@ impl GenericView {
         panes::kind_of(&self.info).is_some_and(panes::restartable)
     }
 
+    fn is_cronjob(&self) -> bool {
+        panes::kind_of(&self.info) == Some(panes::Pane::CronJob)
+    }
+
     pub fn hints(&self) -> Hints {
         let ns = self.can_pick_namespace();
         let pane = panes::kind_of(&self.info);
-        if self.yaml.is_some() {
-            YAML_HINTS
+        if let Some(y) = &self.yaml {
+            if y.is_secret() {
+                SECRET_YAML_HINTS
+            } else {
+                YAML_HINTS
+            }
         } else if self.viewing.is_some() {
             if nodes::is_nodes(&self.info) {
                 NODE_DETAILS_HINTS
@@ -421,6 +410,8 @@ impl GenericView {
             if ns { ARGO_HINTS_NS } else { ARGO_HINTS }
         } else if self.scalable() || self.restartable() {
             if ns { SCALE_HINTS_NS } else { SCALE_HINTS }
+        } else if self.is_cronjob() {
+            if ns { CRONJOB_HINTS_NS } else { CRONJOB_HINTS }
         } else if self.is_service() {
             if ns { SERVICE_HINTS_NS } else { SERVICE_HINTS }
         } else if pane.is_some_and(panes::has_pods) {
@@ -442,15 +433,10 @@ impl GenericView {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, status: &str) {
         let items = self.items();
+        self.list.waiting = !self.watch.listed();
         self.list.prune(&items);
-        let error = self.error.lock().unwrap().clone();
-        let status = if error.is_empty() {
-            status.to_string()
-        } else {
-            format!("watch error: {error}")
-        };
         if let Some(y) = &mut self.yaml {
-            y.render(frame, area, &status);
+            y.render(frame, area, status);
             return;
         }
         if let Some(key) = &self.viewing {
@@ -469,7 +455,7 @@ impl GenericView {
                         area,
                         &details_of(&self.info, &o, usage.as_ref(), pods),
                         &mut TableState::default(),
-                        &status,
+                        status,
                     );
                 }
                 None => self.viewing = None, // deleted while open
@@ -490,7 +476,7 @@ impl GenericView {
             &visible,
             items.len(),
             &mut self.list,
-            &status,
+            status,
         );
         if self.typing {
             let popup = frame
@@ -548,6 +534,8 @@ impl GenericView {
                 KeyCode::Char(c @ ('r' | 'H' | 'S' | 'p')) if self.is_argo_app() => {
                     return Some(Action::Argo(k, argo_op(c)));
                 }
+                KeyCode::Char('t') if self.is_cronjob() => return Some(Action::Trigger(k)),
+                KeyCode::Char('S') if self.is_cronjob() => return Some(Action::Suspend(k)),
                 KeyCode::Char('y') => self.open_yaml(&k),
                 KeyCode::Char('i') if node => {
                     let on_node = |p: &&Arc<Pod>| {
@@ -674,6 +662,8 @@ impl GenericView {
             KeyCode::Char(c @ ('r' | 'H' | 'S' | 'p')) if self.is_argo_app() => {
                 return selected.map(|k| Action::Argo(k, argo_op(c)));
             }
+            KeyCode::Char('t') if self.is_cronjob() => return selected.map(Action::Trigger),
+            KeyCode::Char('S') if self.is_cronjob() => return selected.map(Action::Suspend),
             KeyCode::Esc | KeyCode::Char('q') if self.list.query.is_empty() => {
                 return Some(Action::Close);
             }
@@ -752,7 +742,15 @@ impl GenericView {
     fn open_yaml(&mut self, key: &str) {
         let value =
             crate::find_in(&self.store, key).and_then(|o| serde_yaml_ng::to_value(&*o).ok());
-        self.yaml = value.map(|v| YamlView::new(key.to_string(), v));
+        let secret = self.info.group.is_empty() && self.info.name == "secrets";
+        self.yaml = value.map(|v| {
+            let name = key.to_string();
+            if secret {
+                YamlView::secret(name, v)
+            } else {
+                YamlView::new(name, v)
+            }
+        });
     }
 }
 

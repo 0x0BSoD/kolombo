@@ -2,7 +2,8 @@
 
 use crate::panes::{Pane, images, lines, mark, num, owner, pod_containers, ratio, text};
 use crate::{created_text, field, format_age, status_span};
-use k8s_openapi::{jiff, serde_json::Value};
+use k8s_openapi::jiff;
+use k8s_openapi::serde_json::{Value, json};
 use kube::core::DynamicObject;
 use ratatui::{
     layout::Constraint,
@@ -86,6 +87,42 @@ pub fn columns(w: Pane) -> Vec<(&'static str, Constraint)> {
         ],
         _ => vec![],
     }
+}
+
+/// What `kubectl create job --from=cronjob/x` makes: a Job from the template, owned by the CronJob.
+/// `seconds` (unix time) keeps the names of repeated runs apart.
+pub fn manual_job(cronjob: &DynamicObject, seconds: u64) -> Result<Value, &'static str> {
+    let template = &cronjob.data["spec"]["jobTemplate"];
+    if !template["spec"].is_object() {
+        return Err("no job template");
+    }
+    let name = cronjob.metadata.name.as_deref().unwrap_or_default();
+    // A Job name ends up in a pod label, so 63 characters at most.
+    let suffix = format!("-manual-{:06}", seconds % 1_000_000);
+    let base: String = name.chars().take(63 - suffix.len()).collect();
+    let mut annotations = template["metadata"]["annotations"].clone();
+    if !annotations.is_object() {
+        annotations = json!({});
+    }
+    annotations["cronjob.kubernetes.io/instantiate"] = json!("manual");
+    Ok(json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": format!("{}{suffix}", base.trim_end_matches(['-', '.'])),
+            "namespace": cronjob.metadata.namespace,
+            "labels": template["metadata"]["labels"],
+            "annotations": annotations,
+            "ownerReferences": [{
+                "apiVersion": "batch/v1",
+                "kind": "CronJob",
+                "name": name,
+                "uid": cronjob.metadata.uid,
+                "controller": true,
+            }],
+        },
+        "spec": template["spec"],
+    }))
 }
 
 pub fn status(w: Pane, o: &DynamicObject) -> String {
@@ -351,5 +388,24 @@ mod tests {
             ))
         };
         assert!((t[0].keep)(&job("cj-1")) && !(t[0].keep)(&job("other")));
+    }
+
+    #[test]
+    fn a_manual_job_copies_the_template_and_is_owned() {
+        let cj: DynamicObject = serde_yaml_ng::from_str(&format!(
+            r#"{{"apiVersion": "batch/v1", "kind": "CronJob", "metadata": {{"name": "{}", "namespace": "ops", "uid": "cj-1"}},
+            "spec": {{"jobTemplate": {{"metadata": {{"labels": {{"a": "b"}}}}, "spec": {{"backoffLimit": 2}}}}}}}}"#,
+            "n".repeat(60)
+        ))
+        .unwrap();
+        let job = manual_job(&cj, 1_700_000_123).unwrap();
+        let name = job["metadata"]["name"].as_str().unwrap();
+        assert!(
+            name.len() == 63 && name.ends_with("-manual-000123"),
+            "{name}"
+        );
+        assert_eq!(job["spec"]["backoffLimit"], 2);
+        assert_eq!(job["metadata"]["labels"]["a"], "b");
+        assert_eq!(job["metadata"]["ownerReferences"][0]["uid"], "cj-1");
     }
 }

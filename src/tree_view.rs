@@ -77,9 +77,10 @@ pub struct World {
     pub deployments: Vec<Deployment>,
     pub stateful_sets: Vec<StatefulSet>,
     pub daemon_sets: Vec<DaemonSet>,
+    pub unlisted: BTreeSet<String>, // kinds the API would not list (RBAC)
 }
 
-async fn all<K>(client: &Client, ns: &str) -> Vec<K>
+async fn all<K>(client: &Client, ns: &str, unlisted: &Mutex<BTreeSet<String>>) -> Vec<K>
 where
     K: kube::Resource<DynamicType = ()>
         + Clone
@@ -91,20 +92,25 @@ where
         .list(&ListParams::default())
         .await
         .map(|l| l.items)
-        .unwrap_or_default()
+        .unwrap_or_else(|_| {
+            unlisted.lock().unwrap().insert(K::kind(&()).into_owned());
+            Vec::new()
+        })
 }
 
 impl World {
-    /// Lists in each namespace the tree touches. Failures (RBAC) just leave a kind out.
+    /// Lists in each namespace the tree touches. Failures (RBAC) are recorded in `unlisted`.
     pub async fn load(client: &Client, namespaces: &BTreeSet<String>) -> World {
+        let unlisted = Mutex::default();
+        let failed = &unlisted;
         let parts = join_all(namespaces.iter().map(|ns| async move {
             (
-                all::<Pod>(client, ns).await,
-                all::<ReplicaSet>(client, ns).await,
-                all::<Job>(client, ns).await,
-                all::<Deployment>(client, ns).await,
-                all::<StatefulSet>(client, ns).await,
-                all::<DaemonSet>(client, ns).await,
+                all::<Pod>(client, ns, failed).await,
+                all::<ReplicaSet>(client, ns, failed).await,
+                all::<Job>(client, ns, failed).await,
+                all::<Deployment>(client, ns, failed).await,
+                all::<StatefulSet>(client, ns, failed).await,
+                all::<DaemonSet>(client, ns, failed).await,
             )
         }))
         .await;
@@ -117,6 +123,7 @@ impl World {
             w.stateful_sets.extend(sts);
             w.daemon_sets.extend(ds);
         }
+        w.unlisted = unlisted.into_inner().unwrap();
         w
     }
 }
@@ -272,7 +279,13 @@ fn live(w: &World, kind: &str, ns: &str, name: &str) -> Option<(String, String)>
         };
         (status.to_string(), format!("{ready}/{want}"))
     };
-    let missing = || ("Missing".to_string(), String::new());
+    let missing = || {
+        if w.unlisted.contains(kind) {
+            ("Unknown".to_string(), "cannot list".to_string())
+        } else {
+            ("Missing".to_string(), String::new())
+        }
+    };
     let same = |n: &str, nm: &str| n == ns && nm == name;
     match kind {
         "Deployment" => Some(
@@ -493,7 +506,7 @@ pub fn helm_tree(src: &Source, w: &World) -> Tree {
 }
 
 async fn build(client: &Client, src: &Source) -> Result<Tree, String> {
-    match src {
+    let (mut tree, unlisted) = match src {
         Source::Argo { ns, name } => {
             let gvk = GroupVersionKind::gvk("argoproj.io", "v1alpha1", "Application");
             let api: Api<DynamicObject> = Api::namespaced_with(
@@ -503,13 +516,18 @@ async fn build(client: &Client, src: &Source) -> Result<Tree, String> {
             );
             let app = api.get(name).await.map_err(|e| e.to_string())?;
             let world = World::load(client, &argo_namespaces(&app)).await;
-            Ok(argo_tree(&app, &world))
+            (argo_tree(&app, &world), world.unlisted)
         }
-        Source::Helm { ns, manifest, .. } => Ok(helm_tree(
-            src,
-            &World::load(client, &helm_namespaces(ns, manifest)).await,
-        )),
+        Source::Helm { ns, manifest, .. } => {
+            let world = World::load(client, &helm_namespaces(ns, manifest)).await;
+            (helm_tree(src, &world), world.unlisted)
+        }
+    };
+    if !unlisted.is_empty() {
+        let kinds = unlisted.into_iter().collect::<Vec<_>>().join(", ");
+        tree.header.push(("Cannot list".into(), kinds));
     }
+    Ok(tree)
 }
 
 // ---------- screen ----------
@@ -942,5 +960,22 @@ mod tests {
         ] {
             assert!(text.contains(want), "missing {want}");
         }
+    }
+
+    #[test]
+    fn an_unlisted_kind_is_unknown_only_when_not_found() {
+        let deployment: Deployment = serde_yaml_ng::from_str(
+            r#"{"metadata": {"name": "web", "namespace": "a"}, "spec": {"replicas": 1, "selector": {}, "template": {}}, "status": {"readyReplicas": 1}}"#,
+        )
+        .unwrap();
+        let mut world = World {
+            deployments: vec![deployment],
+            ..Default::default()
+        };
+        let state = |w: &World, ns| live(w, "Deployment", ns, "web").unwrap().0;
+        assert_eq!(state(&world, "b"), "Missing");
+        world.unlisted.insert("Deployment".into());
+        assert_eq!(state(&world, "a"), "Healthy");
+        assert_eq!(state(&world, "b"), "Unknown");
     }
 }
