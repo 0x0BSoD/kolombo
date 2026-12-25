@@ -10,6 +10,8 @@ const EVENT: &str = r#"{"metadata": {"name": "web.1", "namespace": "apps"}, "inv
 const WIDGET: &str = r#"{"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {"name": "gear", "namespace": "apps"}}"#;
 const TABLE: &str = r#"{"kind": "Table", "columnDefinitions": [{"name": "Name", "priority": 0}, {"name": "Teeth", "priority": 0}], "rows": [{"cells": ["gear", "seventeen"], "object": {"metadata": {"name": "gear", "namespace": "apps"}}}]}"#;
 
+const FAILED_JOB: &str = r#"{"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "nightly", "namespace": "apps"}, "status": {"conditions": [{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}]}}"#;
+
 /// Namespaces, one pod, one deployment and enough discovery for `:`. Deletes never answer.
 fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)> {
     move |uri: &str| {
@@ -51,6 +53,11 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
                 Some(crate::fake::list("Widget", &[WIDGET]))
             }
             p if p.ends_with("/widgets") => Some((200, TABLE.into())),
+            "/api/v1/nodes" => Some(crate::fake::list("Node", &[])),
+            p if p.ends_with("/statefulsets") || p.ends_with("/daemonsets") => {
+                Some(crate::fake::list("StatefulSet", &[]))
+            }
+            p if p.ends_with("/jobs") => Some(crate::fake::list("Job", &[FAILED_JOB])),
             "/api/v1/namespaces" => Some(crate::fake::list(
                 "Namespace",
                 &[r#"{"metadata": {"name": "apps"}, "status": {"phase": "Active"}}"#],
@@ -494,5 +501,50 @@ fn a_type_without_a_pane_shows_the_servers_columns() {
             h.screen()
         );
         assert!(h.screen().contains("seventeen"), "{}", h.screen());
+    });
+}
+
+#[test]
+fn issues_lists_what_is_broken_and_opens_it() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("issues");
+        assert_eq!(h.crumbs(), "Issues");
+        for _ in 0..300 {
+            h.frame();
+            if h.screen().contains("BackoffLimitExceeded") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            h.screen().contains("BackoffLimitExceeded"),
+            "{}",
+            h.screen()
+        );
+        assert!(!h.screen().contains("cannot list"), "{}", h.screen());
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Namespaces");
+    });
+}
+
+#[test]
+fn issues_never_looks_clean_when_a_list_is_forbidden() {
+    with_app(true, |h| {
+        h.row("apps");
+        h.open("issues");
+        for _ in 0..300 {
+            h.frame();
+            if h.screen().contains("cannot list deployments") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            h.screen().contains("cannot list deployments"),
+            "{}",
+            h.screen()
+        );
+        assert!(!h.screen().contains("no problems found"), "{}", h.screen());
     });
 }

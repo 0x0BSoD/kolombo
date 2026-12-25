@@ -13,6 +13,7 @@ mod fake;
 mod generic_view;
 mod helm;
 mod images;
+mod issues;
 mod log_view;
 mod net_panes;
 mod nodes;
@@ -869,6 +870,12 @@ const HELM_HINTS: Hints = &[
     ("j/k", "move"),
     (":", "resource"),
     ("Esc/q", "dashboard"),
+];
+const ISSUE_HINTS: Hints = &[
+    ("Enter", "open"),
+    ("j/k", "move"),
+    (":", "resource"),
+    ("Esc/q", "back"),
 ];
 const PF_HINTS: Hints = &[
     ("j/k", "move"),
@@ -3672,6 +3679,7 @@ impl<'a> App<'a> {
                 resources::Target::Namespaces
                 | resources::Target::Dashboard
                 | resources::Target::Helm
+                | resources::Target::Issues
                 | resources::Target::PortForwards => {}
                 resources::Target::Generic => {
                     let view = open_generic(
@@ -3782,6 +3790,11 @@ impl<'a> App<'a> {
                 false => highlighted,
             });
         let target = resource.target();
+        // problems are looked for everywhere, unless a list of one namespace is open
+        let watched_scope = views::generic(&self.stack)
+            .map(|g| g.scope.clone())
+            .or_else(|| views::pods(&self.stack).map(|p| p.scope.clone()))
+            .flatten();
         // an unfiltered pod list is kept as it is; a node's or workload's pods are not "the pods"
         let keep = match self.stack.get(1) {
             Some(View::Listing(l)) if target == resources::Target::Pods => {
@@ -3803,6 +3816,11 @@ impl<'a> App<'a> {
                 client,
                 self.state.namespace.as_deref(),
             ))),
+            resources::Target::Issues => Some(View::Issues(Box::new(issues::Issues::open(
+                rt,
+                client,
+                watched_scope,
+            )))),
             resources::Target::Generic => Some(View::Generic(Box::new(open_generic(
                 client,
                 rt,
@@ -3817,6 +3835,40 @@ impl<'a> App<'a> {
             | resources::Target::PortForwards => None,
         };
         self.stack.extend(view);
+    }
+
+    /// Show the object of a problem: a pod in the pod list, the rest in its type's list, with
+    /// only that object in it.
+    fn open_problem(&mut self, problem: issues::Problem) {
+        let (client, rt, tx) = (self.client, self.rt, self.tx);
+        let crumbs = vec!["issues".to_string(), problem.name.clone()];
+        if problem.plural == "pods" && problem.group.is_empty() {
+            let filter = PodFilter {
+                crumbs,
+                fields: Some(format!("metadata.name={}", problem.name)),
+                labels: None,
+            };
+            let ns = problem.namespace;
+            let pods = open_pods(client, rt, tx, self.activity, ns, Some(filter));
+            let list = Listing::view(Some(pods), self.state.sort.resource);
+            self.stack.push(list);
+            return;
+        }
+        let types = self.resource_types.get();
+        let Some(info) = resources::find(&types, problem.group, problem.plural) else {
+            self.message =
+                "this cluster does not serve that resource type (or discovery is still loading)"
+                    .into();
+            return;
+        };
+        let (ns, sort) = (problem.namespace, self.state.sort.resource);
+        let mut view = open_generic(client, rt, tx, self.activity, info, ns, sort);
+        let name = problem.name;
+        view.filter = Some(generic_view::Filter {
+            crumbs,
+            keep: Arc::new(move |o| o.name_any() == name),
+        });
+        self.stack.push(View::Generic(Box::new(view)));
     }
 
     /// Leave, but ask first while quitting would cut something off.
@@ -4106,6 +4158,7 @@ impl<'a> App<'a> {
             Some(View::Tree(t)) => t.render(frame, body, status),
             Some(View::Helm(h)) => h.render(frame, body, status),
             Some(View::Dashboard(d)) => d.render(frame, body, info, status),
+            Some(View::Issues(i)) => i.render(frame, body, status),
             Some(View::Generic(g)) => g.render(frame, body, status),
             Some(View::Listing(l)) => {
                 if let Some(cd) = &cdetails {
@@ -4863,6 +4916,17 @@ impl<'a> App<'a> {
                             }
                         }
                     }
+                    None => {}
+                }
+                return None;
+            }
+            Some(View::Issues(i)) => {
+                match i.handle_key(key) {
+                    Some(issues::Act::Close) => {
+                        views::truncate(&mut self.stack, self.activity, below)
+                    }
+                    Some(issues::Act::Command) => self.command(),
+                    Some(issues::Act::Open(problem)) => self.open_problem(problem),
                     None => {}
                 }
                 return None;

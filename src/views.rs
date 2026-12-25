@@ -12,6 +12,7 @@ pub enum View {
     Yaml(YamlView),
     Logs(Box<log_view::LogView>),
     PortForwards(TableState),
+    Issues(Box<issues::Issues>),
 }
 
 /// The namespace list, or a pod list, with the details opened from it.
@@ -39,12 +40,16 @@ impl Listing {
     }
 }
 
+fn is_level(view: &View) -> bool {
+    matches!(view, View::Listing(_) | View::Generic(_) | View::Issues(_))
+}
+
 /// The view that says where we are: a list, as opposed to something laid over one.
 pub fn level(stack: &[View]) -> &View {
     stack
         .iter()
         .rev()
-        .find(|v| matches!(v, View::Listing(_) | View::Generic(_)))
+        .find(|v| is_level(v))
         .unwrap_or(&stack[0])
 }
 
@@ -56,10 +61,7 @@ pub fn generic(stack: &[View]) -> Option<&generic_view::GenericView> {
 }
 
 pub fn generic_mut(stack: &mut [View]) -> Option<&mut generic_view::GenericView> {
-    let level = stack
-        .iter_mut()
-        .rev()
-        .find(|v| matches!(v, View::Listing(_) | View::Generic(_)));
+    let level = stack.iter_mut().rev().find(|v| is_level(v));
     match level {
         Some(View::Generic(g)) => Some(g),
         _ => None,
@@ -119,7 +121,10 @@ pub fn watched<'a>(stack: &'a [View], ns_watch: &'a watch::Watch) -> Option<&'a 
             View::Yaml(_) | View::Logs(_) | View::Tree(_) => {}
             View::Generic(g) => return Some(&g.watch),
             View::Listing(l) => return Some(l.pods.as_ref().map_or(ns_watch, |p| &p.watch)),
-            View::Dashboard(_) | View::Helm(_) | View::PortForwards(_) => return None,
+            // issues reports on its own watches
+            View::Dashboard(_) | View::Helm(_) | View::PortForwards(_) | View::Issues(_) => {
+                return None;
+            }
         }
     }
     None
@@ -133,6 +138,7 @@ pub fn crumbs(stack: &[View]) -> Vec<String> {
     match top {
         View::PortForwards(_) => vec!["Port forwards".into()],
         View::Dashboard(_) => vec!["Dashboard".into()],
+        View::Issues(_) => vec!["Issues".into()],
         View::Helm(_) => vec!["Helm releases".into()],
         View::Generic(g) => {
             let mut path = vec!["Namespaces".into()];
@@ -193,6 +199,7 @@ pub fn hints(stack: &[View]) -> Hints {
         Some(View::Tree(_)) => TREE_HINTS,
         Some(View::Helm(_)) => HELM_HINTS,
         Some(View::Dashboard(_)) => DASHBOARD_HINTS,
+        Some(View::Issues(_)) => ISSUE_HINTS,
         Some(View::Generic(g)) => g.hints(),
         Some(View::Yaml(_)) => YAML_HINTS,
         Some(View::Logs(_)) => LOG_HINTS,

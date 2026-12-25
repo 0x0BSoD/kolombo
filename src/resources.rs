@@ -29,6 +29,7 @@ pub enum Target {
     Dashboard,
     Helm,
     PortForwards,
+    Issues,
     Generic, // any other type, through the untyped list
 }
 
@@ -40,6 +41,7 @@ impl ResourceInfo {
             ("", "dashboard") => Target::Dashboard,
             ("", "helmreleases") => Target::Helm,
             ("", "portforwards") => Target::PortForwards,
+            ("", "issues") => Target::Issues,
             _ => Target::Generic,
         }
     }
@@ -75,6 +77,7 @@ pub fn builtin() -> Vec<ResourceInfo> {
         dashboard(),
         helm(),
         port_forwards(),
+        issues(),
     ]
 }
 
@@ -85,6 +88,18 @@ fn helm() -> ResourceInfo {
         singular: "helmrelease".into(),
         short_names: vec!["helm".into(), "hr".into(), "releases".into()],
         kind: "HelmRelease".into(),
+        version: "v1".into(),
+        ..Default::default()
+    }
+}
+
+/// Not an API resource: what looks broken, gathered from several types.
+fn issues() -> ResourceInfo {
+    ResourceInfo {
+        name: "issues".into(),
+        singular: "issue".into(),
+        short_names: vec!["problems".into()],
+        kind: "Issue".into(),
         version: "v1".into(),
         ..Default::default()
     }
@@ -193,6 +208,7 @@ async fn probe(client: &Client) -> Probe {
         out.push(dashboard());
         out.push(helm());
         out.push(port_forwards());
+        out.push(issues());
     }
     Probe {
         types: out,
