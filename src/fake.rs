@@ -3,12 +3,22 @@
 use kube::{Client, client::Body};
 
 pub fn client(mut answer: impl FnMut(&str) -> Option<(u16, String)> + Send + 'static) -> Client {
+    recording(move |_, uri, _| answer(uri))
+}
+
+/// Like `client`, for tests of changes: `answer` also gets the method and the body.
+pub fn recording(
+    mut answer: impl FnMut(&str, &str, &str) -> Option<(u16, String)> + Send + 'static,
+) -> Client {
     let (service, mut handle) =
         tower_test::mock::pair::<http::Request<Body>, http::Response<Body>>();
     tokio::spawn(async move {
         let mut hanging = Vec::new();
         while let Some((request, send)) = handle.next_request().await {
-            match answer(&request.uri().to_string()) {
+            let (head, body) = request.into_parts();
+            let body = body.collect_bytes().await.unwrap_or_default();
+            let body = String::from_utf8_lossy(&body);
+            match answer(head.method.as_str(), &head.uri.to_string(), &body) {
                 Some((status, json)) => {
                     let response = http::Response::builder().status(status);
                     send.send_response(response.body(Body::from(json.into_bytes())).unwrap());

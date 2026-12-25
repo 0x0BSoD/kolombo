@@ -651,3 +651,18 @@ fn an_ingress_tree_shows_backends_their_pods_and_what_is_missing() {
         );
     });
 }
+
+#[test]
+fn h_opens_the_history_of_a_deployment() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("deploy");
+        h.row("web");
+        h.key(KeyCode::Char('H'));
+        assert!(h.crumbs().ends_with("web > History"), "{}", h.crumbs());
+        h.key(KeyCode::Enter); // nothing loaded: nothing to confirm
+        assert!(h.app.modal.is_none());
+        h.key(KeyCode::Esc);
+        assert!(h.crumbs().ends_with("deployments"), "{}", h.crumbs());
+    });
+}

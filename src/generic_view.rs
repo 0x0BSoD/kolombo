@@ -52,7 +52,8 @@ pub enum Action {
         labels: String,
         title: String,
     }, // `l` on a workload or service: merged logs of its pods
-    Tree(crate::tree_view::Source), // Enter on an Argo CD Application: its resource tree
+    History(crate::history::Workload), // `H`: revisions of a workload
+    Tree(crate::tree_view::Source),    // Enter on an Argo CD Application: its resource tree
     Open {
         targets: Vec<net_panes::Target>,
         path: Vec<String>,
@@ -418,6 +419,17 @@ impl GenericView {
         panes::kind_of(&self.info).is_some_and(panes::scalable)
     }
 
+    /// `H`: the revisions of `key`, for the kinds that keep them.
+    fn history(&self, key: &str) -> Option<Action> {
+        let kind = crate::history::Kind::of(&self.info.kind).filter(|_| self.restartable())?;
+        let o = crate::find_in(&self.store, key)?;
+        Some(Action::History(crate::history::Workload {
+            kind,
+            namespace: o.namespace().unwrap_or_default(),
+            name: o.name_any(),
+        }))
+    }
+
     /// `T`: what hangs below `key`, for the kinds that have something below them.
     fn tree(&self, key: &str) -> Option<Action> {
         if !self.has_tree() {
@@ -664,6 +676,7 @@ impl GenericView {
                 KeyCode::Char('S') if self.is_cronjob() => return Some(Action::Suspend(k)),
                 KeyCode::Char('y') => self.open_yaml(&k),
                 KeyCode::Char('T') => return self.tree(&k),
+                KeyCode::Char('H') if self.restartable() => return self.history(&k),
                 KeyCode::Char('i') if node => {
                     let on_node = |p: &&Arc<Pod>| {
                         p.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some(k.as_str())
@@ -778,6 +791,9 @@ impl GenericView {
             KeyCode::Char('C') if node => return selected.map(Action::Drain),
             KeyCode::Char('l') => return selected.and_then(|k| self.logs(&k)),
             KeyCode::Char('T') => return selected.and_then(|k| self.tree(&k)),
+            KeyCode::Char('H') if self.restartable() => {
+                return selected.and_then(|k| self.history(&k));
+            }
             KeyCode::Char('d') | KeyCode::Enter => self.viewing = selected,
             KeyCode::Char('y') => {
                 if let Some(k) = selected {

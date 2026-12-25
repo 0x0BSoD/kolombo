@@ -13,6 +13,7 @@ pub enum View {
     Logs(Box<log_view::LogView>),
     PortForwards(TableState),
     Issues(Box<issues::Issues>),
+    History(Box<history::History>),
 }
 
 /// The namespace list, or a pod list, with the details opened from it.
@@ -119,6 +120,7 @@ pub fn watched<'a>(stack: &'a [View], ns_watch: &'a watch::Watch) -> Option<&'a 
     for view in stack.iter().rev() {
         match view {
             View::Yaml(_) | View::Logs(_) | View::Tree(_) => {}
+            View::History(_) => return None, // it reports its own failures
             View::Generic(g) => return Some(&g.watch),
             View::Listing(l) => return Some(l.pods.as_ref().map_or(ns_watch, |p| &p.watch)),
             // issues reports on its own watches
@@ -169,6 +171,7 @@ pub fn crumbs(stack: &[View]) -> Vec<String> {
                     path.push("Logs".into());
                 }
                 View::Tree(t) => path.extend([t.title(), "Tree".into()]),
+                View::History(h) => path.extend([h.of.name.clone(), "History".into()]),
                 _ => {}
             }
             path
@@ -200,6 +203,7 @@ pub fn hints(stack: &[View]) -> Hints {
         Some(View::Helm(_)) => HELM_HINTS,
         Some(View::Dashboard(_)) => DASHBOARD_HINTS,
         Some(View::Issues(_)) => ISSUE_HINTS,
+        Some(View::History(_)) => HISTORY_HINTS,
         Some(View::Generic(g)) => g.hints(),
         Some(View::Yaml(_)) => YAML_HINTS,
         Some(View::Logs(_)) => LOG_HINTS,

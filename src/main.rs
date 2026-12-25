@@ -12,6 +12,7 @@ mod events;
 mod fake;
 mod generic_view;
 mod helm;
+mod history;
 mod images;
 mod issues;
 mod log_view;
@@ -877,6 +878,7 @@ const HELM_HINTS: Hints = &[
     (":", "resource"),
     ("Esc/q", "dashboard"),
 ];
+const HISTORY_HINTS: Hints = &[("Enter", "roll back"), ("j/k", "move"), ("Esc/q", "back")];
 const ISSUE_HINTS: Hints = &[
     ("Enter", "open"),
     ("j/k", "move"),
@@ -1060,6 +1062,7 @@ const WORKLOAD_HINTS_NS: Hints = &[
     ("l", "logs"),
     ("^n", "namespace"),
     ("T", "tree"),
+    ("H", "history"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -1096,6 +1099,7 @@ const WORKLOAD_HINTS: Hints = &[
     ("Enter", "pods"),
     ("l", "logs"),
     ("T", "tree"),
+    ("H", "history"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -1115,6 +1119,7 @@ const SCALE_HINTS_NS: Hints = &[
     ("R", "restart"),
     ("^n", "namespace"),
     ("T", "tree"),
+    ("H", "history"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -1132,6 +1137,7 @@ const SCALE_HINTS: Hints = &[
     ("s", "scale"),
     ("R", "restart"),
     ("T", "tree"),
+    ("H", "history"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -2270,6 +2276,11 @@ enum Modal {
         key: String,
         yes: bool,
     }, // run a CronJob now
+    Rollback {
+        of: history::Workload,
+        to: history::Revision,
+        yes: bool,
+    },
     Notice(String), // stays until dismissed
     Contexts {
         query: String,
@@ -2787,6 +2798,13 @@ fn render_modal(
             frame.render_widget(Clear, area);
             frame.render_widget(paragraph, area);
         }
+        Modal::Rollback { of, to, yes } => render_confirm(
+            frame,
+            " Roll back (y/n, Enter) ",
+            format!("Roll {} back to revision {}?", of.name, to.number),
+            &format!("images: {}", to.images),
+            *yes,
+        ),
         Modal::Trigger { key, yes } => render_confirm(
             frame,
             " Run now (y/n, Enter) ",
@@ -2987,7 +3005,7 @@ fn spawn_op(
 ) {
     if readonly() {
         // The future is dropped unpolled, so nothing reaches the cluster. This is the one choke
-        // point for delete, create, scale, restart, edit-save, cordon and drain.
+        // point for delete, create, scale, restart, edit-save, cordon, drain and rollback.
         let _ = tx.send(Done {
             id: u64::MAX, // matches no Activity entry
             message: Some(format!("read-only mode: not done: {label}")),
@@ -4234,6 +4252,7 @@ impl<'a> App<'a> {
             Some(View::Tree(t)) => t.render(frame, body, status),
             Some(View::Helm(h)) => h.render(frame, body, status),
             Some(View::Dashboard(d)) => d.render(frame, body, info, status),
+            Some(View::History(h)) => h.render(frame, body, status),
             Some(View::Issues(i)) => i.render(frame, body, status),
             Some(View::Generic(g)) => g.render(frame, body, status),
             Some(View::Listing(l)) => {
@@ -4545,6 +4564,19 @@ impl<'a> App<'a> {
                         Some(Modal::Trigger { key: k, yes: !yes })
                     }
                     _ => Some(Modal::Trigger { key: k, yes }),
+                },
+                Modal::Rollback { of, to, yes } => match key.code {
+                    code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
+                        let label = format!("rolling back {}", of.name);
+                        let work = history::rollback(client.clone(), of, to);
+                        spawn_op(rt, tx, self.activity, label, work);
+                        None
+                    }
+                    KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => None,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l') => {
+                        Some(Modal::Rollback { of, to, yes: !yes })
+                    }
+                    _ => Some(Modal::Rollback { of, to, yes }),
                 },
                 Modal::Contexts {
                     mut query,
@@ -5007,6 +5039,18 @@ impl<'a> App<'a> {
                 }
                 return None;
             }
+            Some(View::History(h)) => {
+                match h.handle_key(key) {
+                    Some(history::Act::Close) => {
+                        views::truncate(&mut self.stack, self.activity, below)
+                    }
+                    Some(history::Act::Rollback(of, to)) => {
+                        self.modal = Some(Modal::Rollback { of, to, yes: false })
+                    }
+                    None => {}
+                }
+                return None;
+            }
             Some(View::Dashboard(d)) => {
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => return self.quit(),
@@ -5152,6 +5196,10 @@ impl<'a> App<'a> {
                 }
                 Some(generic_view::Action::Trigger(key)) => {
                     self.modal = Some(Modal::Trigger { key, yes: false });
+                }
+                Some(generic_view::Action::History(of)) => {
+                    let history = history::History::open(rt, client, of);
+                    self.stack.push(View::History(Box::new(history)));
                 }
                 Some(generic_view::Action::Suspend(key)) => {
                     if let Some(g) = views::generic(&self.stack)
