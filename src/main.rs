@@ -25,6 +25,7 @@ mod spinner;
 mod state;
 mod theme;
 mod tree_view;
+mod views;
 mod watch;
 mod yaml_view;
 
@@ -64,6 +65,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use views::{Listing, View};
 use yaml_view::{Outcome, YamlView};
 
 /// Everything the generic helpers need from a Kubernetes resource type.
@@ -2209,12 +2211,12 @@ fn container_names(pod: &Pod) -> Vec<String> {
 
 /// Log view of one pod: just `only`, or every container when None.
 fn open_logs(
-    pods: &Option<PodLevel>,
+    pods: Option<&PodLevel>,
     rt: &tokio::runtime::Handle,
     name: String,
     only: Option<String>,
 ) -> Option<log_view::LogView> {
-    let p = pods.as_ref()?;
+    let p = pods?;
     let containers = match only {
         Some(c) => vec![c],
         None => container_names(&*find_in(&p.store, &name)?),
@@ -2227,12 +2229,12 @@ fn open_logs(
 fn open_shell(
     terminal: &mut DefaultTerminal,
     context: &str,
-    pods: &Option<PodLevel>,
+    pods: Option<&PodLevel>,
     key: &str,
     container: &str,
     message: &mut String,
 ) {
-    let Some(pod) = pods.as_ref().and_then(|p| find_in(&p.store, key)) else {
+    let Some(pod) = pods.and_then(|p| find_in(&p.store, key)) else {
         return;
     };
     let target = shell::Target {
@@ -3507,27 +3509,12 @@ struct App<'a> {
     activity: &'a mut Activity,
     notices: &'a mut Vec<String>,
     pods_info: resources::ResourceInfo,
-    /// lists[0] is namespaces; a pod level pushes a second one and pops it on the way back.
-    lists: Vec<ListView>,
-    pods: Option<PodLevel>,
-    typing: bool,            // true while the search popup is open
-    viewing: Option<String>, // object shown in the details view (of the active level)
+    stack: Vec<View>, // what is open, the namespace list at the bottom; see `views`
     ops_seen: u64,
     started: Instant,
-    modal: Option<Modal>,          // delete/new/help popup, when open
-    container_sel: TableState,     // selected row of the details Containers table
-    cview: Option<(String, bool)>, // container pane: (name, is init)
-    env_sel: TableState,           // scroll position of the container's env table
-    logs: Option<log_view::LogView>,
-    generic: Option<generic_view::GenericView>, // list of any other resource type
-    dashboard: Option<dashboard::Dashboard>,    // the start screen
-    helm: Option<helm::HelmView>,               // Helm release list
-    forwards: Vec<port_forward::Forward>,       // live port forwards
-    pf_pane: Option<TableState>,                // `:pf`, over whatever is below
-    tree: Option<tree_view::TreeView>,          // resource tree over whatever list is below
-    parked: Vec<generic_view::GenericView>,     // the lists we came down from, nearest last
-    yaml: Option<YamlView>,                     // read-only YAML pane
-    clipboard: Option<arboard::Clipboard>,      // created on first copy, kept alive
+    modal: Option<Modal>,                  // delete/new/help popup, when open
+    forwards: Vec<port_forward::Forward>,  // live port forwards
+    clipboard: Option<arboard::Clipboard>, // created on first copy, kept alive
     message: String, // result of the last action; expires after a few seconds, see `notice_ttl`
     message_seen: String, // to notice when `message` changed
     message_at: Instant, // when it appeared
@@ -3583,24 +3570,10 @@ impl<'a> App<'a> {
             activity,
             notices,
             pods_info,
-            lists: vec![ListView::sorted(state.sort.namespaces)],
-            pods: None,
-            typing: false,
-            viewing: None,
+            stack: vec![Listing::view(None, state.sort.namespaces)],
             started: Instant::now(),
             modal: None,
-            container_sel: TableState::default(),
-            cview: None,
-            env_sel: TableState::default(),
-            logs: None,
-            generic: None,
-            dashboard: None,
-            helm: None,
             forwards: Vec::new(),
-            pf_pane: None,
-            tree: None,
-            parked: Vec::new(),
-            yaml: None,
             clipboard: None,
             message: notice,
             message_seen: String::new(),
@@ -3618,29 +3591,31 @@ impl<'a> App<'a> {
         let (client, rt, tx) = (self.client, self.rt, self.tx);
         let remembered = self.state.resource.clone();
         if self.state.open == state::Level::Dashboard {
-            self.dashboard = Some(dashboard::Dashboard::open(rt, client));
+            let dashboard = dashboard::Dashboard::open(rt, client);
+            self.stack.push(View::Dashboard(dashboard));
         } else if self.state.open == state::Level::Resource
             && !remembered.version.is_empty()
             && !remembered.kind.is_empty()
         {
             match remembered.target() {
                 resources::Target::Pods => {
-                    self.pods = Some(open_pods(
+                    let pods = open_pods(
                         client,
                         rt,
                         tx,
                         self.activity,
                         self.state.namespace.clone(),
                         None,
-                    ));
-                    self.lists.push(ListView::sorted(self.state.sort.resource));
+                    );
+                    let list = Listing::view(Some(pods), self.state.sort.resource);
+                    self.stack.push(list);
                 }
                 resources::Target::Namespaces
                 | resources::Target::Dashboard
                 | resources::Target::Helm
                 | resources::Target::PortForwards => {}
                 resources::Target::Generic => {
-                    self.generic = Some(open_generic(
+                    let view = open_generic(
                         client,
                         rt,
                         tx,
@@ -3648,7 +3623,8 @@ impl<'a> App<'a> {
                         remembered,
                         self.state.namespace.clone(),
                         self.state.sort.resource,
-                    ));
+                    );
+                    self.stack.push(View::Generic(Box::new(view)));
                 }
             }
         }
@@ -3686,9 +3662,12 @@ impl<'a> App<'a> {
 
     /// Keys are search text right now, not commands.
     fn typing_anywhere(&self) -> bool {
-        self.typing
-            || self.generic.as_ref().is_some_and(|g| g.typing)
-            || self.logs.as_ref().is_some_and(log_view::LogView::typing)
+        match self.stack.last() {
+            Some(View::Listing(l)) => l.typing,
+            Some(View::Generic(g)) => g.typing,
+            Some(View::Logs(l)) => l.typing(),
+            _ => false,
+        }
     }
 
     /// The exit to take once the other context has answered.
@@ -3716,6 +3695,69 @@ impl<'a> App<'a> {
                 None
             }
         }
+    }
+
+    /// Open the `:` popup.
+    fn command(&mut self) {
+        self.modal = Some(Modal::Command {
+            query: String::new(),
+            sel: 0,
+        });
+    }
+
+    /// Switch to the list of `resource`, as picked with `:`. `highlighted` is the namespace under
+    /// the cursor, the scope when no list that has one is open.
+    fn go_to(&mut self, resource: resources::ResourceInfo, highlighted: Option<String>) {
+        let (client, rt, tx) = (self.client, self.rt, self.tx);
+        if let Some(View::PortForwards(_)) = self.stack.last() {
+            let below = self.stack.len() - 1;
+            views::truncate(&mut self.stack, self.activity, below);
+        }
+        // the namespace to keep: the open list's, else the highlighted one
+        let dashboard = self.stack.iter().any(|v| matches!(v, View::Dashboard(_)));
+        let scope = views::generic(&self.stack)
+            .map(|g| g.scope.clone())
+            .or_else(|| views::pods(&self.stack).map(|p| p.scope.clone()))
+            .unwrap_or_else(|| match dashboard {
+                true => self.state.namespace.clone(),
+                false => highlighted,
+            });
+        let target = resource.target();
+        // an unfiltered pod list is kept as it is; a node's or workload's pods are not "the pods"
+        let keep = match self.stack.get(1) {
+            Some(View::Listing(l)) if target == resources::Target::Pods => {
+                l.pods.as_ref().is_some_and(|p| p.filter.is_none())
+            }
+            _ => false,
+        };
+        views::truncate(&mut self.stack, self.activity, if keep { 2 } else { 1 });
+        let view = match target {
+            resources::Target::Pods if !keep => {
+                let pods = open_pods(client, rt, tx, self.activity, scope, None);
+                Some(Listing::view(Some(pods), self.state.sort.resource))
+            }
+            resources::Target::Dashboard => {
+                Some(View::Dashboard(dashboard::Dashboard::open(rt, client)))
+            }
+            resources::Target::Helm => Some(View::Helm(helm::HelmView::open(
+                rt,
+                client,
+                self.state.namespace.as_deref(),
+            ))),
+            resources::Target::Generic => Some(View::Generic(Box::new(open_generic(
+                client,
+                rt,
+                tx,
+                self.activity,
+                resource,
+                scope,
+                self.state.sort.resource,
+            )))),
+            resources::Target::Pods
+            | resources::Target::Namespaces
+            | resources::Target::PortForwards => None,
+        };
+        self.stack.extend(view);
     }
 
     /// Leave, but ask first while quitting would cut something off.
@@ -3775,12 +3817,7 @@ impl<'a> App<'a> {
             self.message_seen.clear();
         }
         // A fresh result first, then what is running, then what is wrong with the list on screen.
-        let watched = match (&self.generic, &self.pods) {
-            _ if self.dashboard.is_some() || self.helm.is_some() || self.pf_pane.is_some() => None,
-            (Some(g), _) => Some(&g.watch),
-            (None, Some(p)) => Some(&p.watch),
-            (None, None) => Some(&*self.ns_watch),
-        };
+        let watched = views::watched(&self.stack, self.ns_watch);
         let listed = watched.is_none_or(watch::Watch::listed);
         let status = if !self.message.is_empty() {
             sanitize::clean(&tidy_error(&self.message))
@@ -3792,23 +3829,30 @@ impl<'a> App<'a> {
                 .map(|e| sanitize::clean(&tidy_error(&format!("watch error: {e}"))))
                 .unwrap_or_default()
         };
-        let in_pods = self.pods.is_some();
-
         // Mirror what is on screen into `state`; write the file only when something changed.
-        self.state.sort.namespaces = state::Sort::of(&self.lists[0]);
-        if let Some(g) = self.generic.as_ref().filter(|g| g.filter.is_none()) {
-            self.state.sort.resource = state::Sort::of(&g.list);
-            self.state.resource = g.info.clone();
-            self.state.namespace = g.scope.clone();
-        } else if let Some(p) = self.pods.as_ref().filter(|p| p.filter.is_none()) {
-            // (a node's or workload's pod list is a detour from its list; it is not remembered)
-            self.state.sort.resource = state::Sort::of(&self.lists[1]);
-            self.state.resource = self.pods_info.clone();
-            self.state.namespace = p.scope.clone();
+        if let Some(View::Listing(namespaces)) = self.stack.first() {
+            self.state.sort.namespaces = state::Sort::of(&namespaces.list);
         }
-        self.state.open = if self.dashboard.is_some() {
+        // (a node's or workload's pod list is a detour from its list; it is not remembered)
+        match views::level(&self.stack) {
+            View::Generic(g) if g.filter.is_none() => {
+                self.state.sort.resource = state::Sort::of(&g.list);
+                self.state.resource = g.info.clone();
+                self.state.namespace = g.scope.clone();
+            }
+            View::Listing(l) => {
+                if let Some(p) = l.pods.as_ref().filter(|p| p.filter.is_none()) {
+                    self.state.sort.resource = state::Sort::of(&l.list);
+                    self.state.resource = self.pods_info.clone();
+                    self.state.namespace = p.scope.clone();
+                }
+            }
+            _ => {}
+        }
+        let dashboard = self.stack.iter().any(|v| matches!(v, View::Dashboard(_)));
+        self.state.open = if dashboard {
             state::Level::Dashboard
-        } else if self.generic.is_some() || self.pods.is_some() {
+        } else if views::generic(&self.stack).is_some() || views::pods(&self.stack).is_some() {
             state::Level::Resource
         } else {
             state::Level::Namespaces
@@ -3821,14 +3865,16 @@ impl<'a> App<'a> {
             }
             self.saved = self.state.clone(); // also after a failure, so it is not retried every frame
         }
-        let kind: String = match &self.generic {
+        let in_pods = views::pods(&self.stack).is_some();
+        let kind: String = match views::generic(&self.stack) {
             Some(g) => g.info.kind.to_lowercase(),
             None if in_pods => "pod".into(),
             None => "namespace".into(),
         };
 
         // Snapshot of the active level's informer cache; changes as watch events arrive.
-        let items: Vec<Item> = match &self.pods {
+        let level = views::listing(&self.stack);
+        let items: Vec<Item> = match &level.pods {
             Some(p) => {
                 let marks = port_forward::marked(
                     &self.forwards,
@@ -3850,7 +3896,7 @@ impl<'a> App<'a> {
             None => store.state().iter().map(|o| ns_item(o)).collect(),
         };
         // Copy of the latest usage numbers (cloned so the lock isn't held while drawing).
-        let metrics: Option<Arc<MetricsState>> = self
+        let metrics: Option<Arc<MetricsState>> = level
             .pods
             .as_ref()
             .map(|p| Arc::clone(&p.metrics.lock().unwrap()));
@@ -3885,7 +3931,7 @@ impl<'a> App<'a> {
             }
             _ => vec![],
         };
-        if let Some(g) = &mut self.generic {
+        if let Some(g) = views::generic_mut(&mut self.stack) {
             g.forwarded = match panes::kind_of(&g.info) {
                 Some(panes::Pane::Service) => port_forward::marked(
                     &self.forwards,
@@ -3895,36 +3941,37 @@ impl<'a> App<'a> {
                 _ => Default::default(),
             };
         }
-        let list = self.lists.last_mut().unwrap();
-        list.waiting = !listed;
-        list.prune(&items);
-        let order = visible_order(&items, list, &self.matcher);
-        list.ensure_selected(order.len());
-        let selected = list
+        let level = views::listing_mut(&mut self.stack);
+        level.list.waiting = !listed;
+        level.list.prune(&items);
+        let order = visible_order(&items, &level.list, &self.matcher);
+        level.list.ensure_selected(order.len());
+        let selected = level
+            .list
             .table
             .selected()
             .and_then(|i| order.get(i))
             .map(|&i| items[i].name.clone());
 
         // Details are looked up live each frame; if the object vanished, go back to the list.
-        let details: Option<Details> = self.viewing.as_ref().and_then(|n| match &self.pods {
+        let details: Option<Details> = level.viewing.as_ref().and_then(|n| match &level.pods {
             Some(p) => find_in(&p.store, n).map(|o| pod_details(&o, &p.events)),
             None => find_in(store, n).map(|o| ns_details(&o)),
         });
         if details.is_none() {
-            self.viewing = None;
+            level.viewing = None;
         }
-        let cdetails = match (&self.cview, &self.viewing, &self.pods) {
+        let cdetails = match (&level.cview, &level.viewing, &level.pods) {
             (Some((c, init)), Some(v), Some(p)) => {
                 find_in(&p.store, v).and_then(|o| container_view::build(&o, c, *init))
             }
             _ => None,
         };
         if cdetails.is_none() {
-            self.cview = None;
+            level.cview = None;
         }
         // Usage history of the open container; None when metrics-server has nothing for it.
-        let samples: Option<Vec<Usage>> = match (&self.cview, &self.viewing, &self.pods) {
+        let samples: Option<Vec<Usage>> = match (&level.cview, &level.viewing, &level.pods) {
             (Some((c, _)), Some(v), Some(p)) => p
                 .history
                 .lock()
@@ -3934,71 +3981,8 @@ impl<'a> App<'a> {
             _ => None,
         };
 
-        let mut crumbs: Vec<String> = vec!["Namespaces".into()];
-        if let Some(p) = &self.pods {
-            match &p.filter {
-                Some(f) => {
-                    crumbs.truncate(1);
-                    crumbs.extend(f.crumbs.clone());
-                }
-                None => crumbs.push(p.scope.clone().unwrap_or_else(|| "All namespaces".into())),
-            }
-            crumbs.push("Pods".into());
-        }
-        let hints: Hints = if self.pf_pane.is_some() {
-            crumbs = vec!["Port forwards".into()];
-            PF_HINTS
-        } else if let Some(t) = &self.tree {
-            if self.helm.is_some() {
-                crumbs = vec!["Helm releases".into()];
-            } else if let Some(g) = &self.generic {
-                crumbs.truncate(1);
-                crumbs.extend(g.crumbs());
-            }
-            crumbs.push(t.title());
-            crumbs.push("Tree".into());
-            TREE_HINTS
-        } else if self.helm.is_some() {
-            crumbs = vec!["Helm releases".into()];
-            HELM_HINTS
-        } else if self.dashboard.is_some() {
-            crumbs = vec!["Dashboard".into()];
-            DASHBOARD_HINTS
-        } else if let Some(g) = &self.generic {
-            crumbs.truncate(1);
-            crumbs.extend(g.crumbs());
-            if self.logs.is_some() {
-                crumbs.push("Logs".into());
-                LOG_HINTS // logs opened from this list
-            } else {
-                g.hints()
-            }
-        } else if let Some(v) = &self.yaml {
-            crumbs.push(v.name());
-            crumbs.push("YAML".into());
-            YAML_HINTS
-        } else if let Some(l) = &self.logs {
-            crumbs.push(l.pod().to_string());
-            crumbs.push("Logs".into());
-            LOG_HINTS
-        } else if let Some(n) = &self.viewing {
-            crumbs.push(n.clone());
-            crumbs.push("Details".into());
-            if let Some((c, _)) = &self.cview {
-                crumbs.push(c.clone());
-            }
-            if self.cview.is_some() {
-                CONTAINER_HINTS
-            } else if in_pods {
-                POD_DETAILS_HINTS
-            } else {
-                DETAILS_HINTS
-            }
-        } else if in_pods {
-            POD_HINTS
-        } else {
-            LIST_HINTS
-        };
+        let crumbs = views::crumbs(&self.stack);
+        let hints = views::hints(&self.stack);
 
         Snapshot {
             items,
@@ -4035,7 +4019,6 @@ impl<'a> App<'a> {
             ..
         } = snap;
         let visible = snap.visible();
-        let list = self.lists.last_mut().unwrap();
         if too_small(frame.area()) {
             render_too_small(frame, frame.area());
             return;
@@ -4046,62 +4029,73 @@ impl<'a> App<'a> {
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        if self.logs.as_ref().is_some_and(|l| l.is_full()) {
-            // Bare text over the whole screen, so a terminal selection copies only log text.
-            if let Some(l) = &mut self.logs {
-                l.render(frame, frame.area(), status);
-            }
+        // Bare text over the whole screen, so a terminal selection copies only log text.
+        if let Some(View::Logs(l)) = self.stack.last_mut()
+            && l.is_full()
+        {
+            l.render(frame, frame.area(), status);
             return;
         }
         render_header(frame, head, info, crumbs);
         render_footer(frame, foot, hints, &self.forwards);
-        if let Some(table) = &mut self.pf_pane {
-            port_forward::render(frame, body, &self.forwards, table, status);
-        } else if let Some(v) = &mut self.yaml {
-            v.render(frame, body, status);
-        } else if let Some(l) = &mut self.logs {
-            l.render(frame, body, status);
-        } else if let Some(t) = &mut self.tree {
-            t.render(frame, body, status);
-        } else if let Some(h) = &mut self.helm {
-            h.render(frame, body, status);
-        } else if let Some(d) = &mut self.dashboard {
-            d.render(frame, body, info, status);
-        } else if let Some(g) = &mut self.generic {
-            g.render(frame, body, status);
-        } else if let Some(cd) = &cdetails {
-            container_view::render(
-                frame,
-                body,
-                cd,
-                samples.as_deref(),
-                &mut self.env_sel,
-                status,
-            );
-        } else if let Some(d) = &details {
-            render_details(frame, body, d, &mut self.container_sel, status);
-        } else {
-            let kind = metrics
-                .as_deref()
-                .map_or(ListKind::Namespaces, ListKind::Pods);
-            render_list(frame, body, kind, &visible, items.len(), list, status);
+        match self.stack.last_mut() {
+            Some(View::PortForwards(table)) => {
+                port_forward::render(frame, body, &self.forwards, table, status)
+            }
+            Some(View::Yaml(v)) => v.render(frame, body, status),
+            Some(View::Logs(l)) => l.render(frame, body, status),
+            Some(View::Tree(t)) => t.render(frame, body, status),
+            Some(View::Helm(h)) => h.render(frame, body, status),
+            Some(View::Dashboard(d)) => d.render(frame, body, info, status),
+            Some(View::Generic(g)) => g.render(frame, body, status),
+            Some(View::Listing(l)) => {
+                if let Some(cd) = &cdetails {
+                    container_view::render(
+                        frame,
+                        body,
+                        cd,
+                        samples.as_deref(),
+                        &mut l.env_sel,
+                        status,
+                    );
+                } else if let Some(d) = &details {
+                    render_details(frame, body, d, &mut l.container_sel, status);
+                } else {
+                    let kind = metrics
+                        .as_deref()
+                        .map_or(ListKind::Namespaces, ListKind::Pods);
+                    render_list(
+                        frame,
+                        body,
+                        kind,
+                        &visible,
+                        items.len(),
+                        &mut l.list,
+                        status,
+                    );
+                }
+            }
+            None => {}
         }
         if let Some(m) = &self.modal {
             render_modal(frame, m, ns_matches, res_matches);
         }
-        if self.typing && self.yaml.is_none() && details.is_none() {
+        if let Some(View::Listing(l)) = self.stack.last()
+            && l.typing
+            && details.is_none()
+        {
             // Floating box: 50% wide, 3 rows tall, centered.
             let popup = frame
                 .area()
                 .centered(Constraint::Percentage(50), Constraint::Length(3));
             frame.render_widget(Clear, popup); // wipe what's underneath
             frame.render_widget(
-                Paragraph::new(list.query.as_str()).block(Block::bordered().title(" Search ")),
+                Paragraph::new(l.list.query.as_str()).block(Block::bordered().title(" Search ")),
                 popup,
             );
             // +1 skips the border; cursor sits after the typed text.
             frame.set_cursor_position((
-                popup.x + 1 + list.query.chars().count() as u16,
+                popup.x + 1 + l.list.query.chars().count() as u16,
                 popup.y + 1,
             ));
         }
@@ -4146,20 +4140,20 @@ impl<'a> App<'a> {
                         for name in &names {
                             let label = format!("deleting {name}");
                             let real = name.rsplit('/').next().unwrap_or(name).to_string(); // key -> real name
-                            match &self.pods {
-                                _ if self.generic.is_some() => {
-                                    let api = self.generic.as_ref().unwrap().api_for(name);
+                            match (views::generic(&self.stack), views::pods(&self.stack)) {
+                                (Some(g), _) => {
+                                    let api = g.api_for(name);
                                     spawn_op(rt, tx, self.activity, label, async move {
                                         delete_obj(&api, &real).await
                                     });
                                 }
-                                Some(p) => {
+                                (None, Some(p)) => {
                                     let api = p.api_for(name);
                                     spawn_op(rt, tx, self.activity, label, async move {
                                         delete_obj(&api, &real).await
                                     });
                                 }
-                                None => {
+                                (None, None) => {
                                     let (api, name) = (api.clone(), name.clone());
                                     spawn_op(rt, tx, self.activity, label, async move {
                                         delete_obj(&api, &name).await
@@ -4168,14 +4162,12 @@ impl<'a> App<'a> {
                             }
                         }
                         // the marks of what was just deleted are spent
-                        let marked = match self.generic.as_mut() {
-                            Some(g) => Some(&mut g.list.marked),
-                            None => self.lists.last_mut().map(|l| &mut l.marked),
+                        let marked = match views::generic_mut(&mut self.stack) {
+                            Some(g) => &mut g.list.marked,
+                            None => &mut views::listing_mut(&mut self.stack).list.marked,
                         };
-                        if let Some(m) = marked {
-                            m.retain(|k| !names.contains(k));
-                        }
-                        self.viewing = None;
+                        marked.retain(|k| !names.contains(k));
+                        views::listing_mut(&mut self.stack).viewing = None;
                         None
                     }
                     KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => None,
@@ -4194,7 +4186,8 @@ impl<'a> App<'a> {
                     mut input,
                 } => {
                     match key.code {
-                        KeyCode::Enter => match (input.parse::<u32>(), &self.generic) {
+                        KeyCode::Enter => match (input.parse::<u32>(), views::generic(&self.stack))
+                        {
                             (Ok(n), Some(g)) => {
                                 let (api, real) = (
                                     g.api_for(&k),
@@ -4275,7 +4268,7 @@ impl<'a> App<'a> {
                     yes,
                 } => match key.code {
                     code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
-                        if let Some(g) = &self.generic {
+                        if let Some(g) = views::generic(&self.stack) {
                             let (api, real) = (
                                 g.api_for(&k),
                                 k.rsplit('/').next().unwrap_or(&k).to_string(),
@@ -4310,7 +4303,7 @@ impl<'a> App<'a> {
                 },
                 Modal::ArgoSync { key: k, yes } => match key.code {
                     code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
-                        if let Some(g) = &self.generic {
+                        if let Some(g) = views::generic(&self.stack) {
                             let real = k.rsplit('/').next().unwrap_or(&k).to_string();
                             match find_in(g.store(), &k).map(|o| argo_panes::sync_patch(&o)) {
                                 Some(Ok(patch)) => {
@@ -4343,7 +4336,7 @@ impl<'a> App<'a> {
                 Modal::Trigger { key: k, yes } => match key.code {
                     code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
                         let seconds = jiff::Timestamp::now().as_second().unsigned_abs();
-                        if let Some(g) = &self.generic
+                        if let Some(g) = views::generic(&self.stack)
                             && let Some(cj) = find_in(g.store(), &k)
                         {
                             match batch_panes::manual_job(&cj, seconds) {
@@ -4490,29 +4483,30 @@ impl<'a> App<'a> {
                                 Some(i) => ns_matches.get(i).map(|n| Some(n.clone())),
                             };
                             if let Some(scope) = target.filter(|t| *t != current) {
-                                if let Some(old) = self.generic.take() {
-                                    // same resource type, new namespace
-                                    self.activity.finish(old.loading);
-                                    let info = old.info.clone();
-                                    self.generic = Some(open_generic(
-                                        client,
-                                        rt,
-                                        tx,
-                                        self.activity,
-                                        info,
-                                        scope,
-                                        self.state.sort.resource,
-                                    ));
-                                } else {
-                                    if let Some(old) = self.pods.take() {
-                                        self.activity.finish(old.loading); // dropping `old` aborts its watchers
+                                // the same list in the new namespace; what is below it stays
+                                let info = views::generic(&self.stack).map(|g| g.info.clone());
+                                let below = self.stack.len() - 1;
+                                views::truncate(&mut self.stack, self.activity, below);
+                                let view = match info {
+                                    Some(info) => {
+                                        let sort = self.state.sort.resource;
+                                        View::Generic(Box::new(open_generic(
+                                            client,
+                                            rt,
+                                            tx,
+                                            self.activity,
+                                            info,
+                                            scope,
+                                            sort,
+                                        )))
                                     }
-                                    self.pods =
-                                        Some(open_pods(client, rt, tx, self.activity, scope, None));
-                                    *self.lists.last_mut().unwrap() =
-                                        ListView::sorted(self.state.sort.resource);
-                                    self.viewing = None;
-                                }
+                                    None => {
+                                        let pods =
+                                            open_pods(client, rt, tx, self.activity, scope, None);
+                                        Listing::view(Some(pods), self.state.sort.resource)
+                                    }
+                                };
+                                self.stack.push(view);
                             }
                             None
                         }
@@ -4624,94 +4618,11 @@ impl<'a> App<'a> {
                                 }
                                 // an overlay: what is underneath stays as it was
                                 Some(r) if r.target() == resources::Target::PortForwards => {
-                                    self.pf_pane = Some(TableState::default());
-                                }
-                                Some(r) => {
-                                    self.pf_pane = None;
-                                    // namespace to keep: the open list's, else the highlighted namespace
-                                    let scope = self
-                                        .generic
-                                        .as_ref()
-                                        .map(|g| g.scope.clone())
-                                        .or_else(|| self.pods.as_ref().map(|p| p.scope.clone()))
-                                        .unwrap_or_else(|| {
-                                            if self.dashboard.is_some() {
-                                                self.state.namespace.clone()
-                                            } else {
-                                                selected.clone()
-                                            }
-                                        });
-                                    self.dashboard = None;
-                                    self.helm = None;
-                                    self.tree = None;
-                                    self.parked.clear();
-                                    if let Some(old) = self.generic.take() {
-                                        self.activity.finish(old.loading);
-                                    }
-                                    match r.target() {
-                                        resources::Target::Pods => {
-                                            // a node's or workload's pods are not "the pods"
-                                            if let Some(p) =
-                                                self.pods.take_if(|p| p.filter.is_some())
-                                            {
-                                                self.activity.finish(p.loading);
-                                                self.lists.pop();
-                                            }
-                                            if self.pods.is_none() {
-                                                self.pods = Some(open_pods(
-                                                    client,
-                                                    rt,
-                                                    tx,
-                                                    self.activity,
-                                                    scope,
-                                                    None,
-                                                ));
-                                                self.lists.push(ListView::sorted(
-                                                    self.state.sort.resource,
-                                                ));
-                                            }
-                                        }
-                                        resources::Target::PortForwards => {} // handled above
-                                        resources::Target::Namespaces
-                                        | resources::Target::Dashboard
-                                        | resources::Target::Helm => {
-                                            self.parked.clear();
-                                            if let Some(p) = self.pods.take() {
-                                                self.activity.finish(p.loading);
-                                                self.lists.pop();
-                                            }
-                                            match r.target() {
-                                                resources::Target::Dashboard => {
-                                                    self.dashboard =
-                                                        Some(dashboard::Dashboard::open(rt, client))
-                                                }
-                                                resources::Target::Helm => {
-                                                    self.helm = Some(helm::HelmView::open(
-                                                        rt,
-                                                        client,
-                                                        self.state.namespace.as_deref(),
-                                                    ))
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                        resources::Target::Generic => {
-                                            if let Some(p) = self.pods.take() {
-                                                self.activity.finish(p.loading);
-                                                self.lists.pop();
-                                            }
-                                            self.generic = Some(open_generic(
-                                                client,
-                                                rt,
-                                                tx,
-                                                self.activity,
-                                                r.clone(),
-                                                scope,
-                                                self.state.sort.resource,
-                                            ));
-                                        }
+                                    if !matches!(self.stack.last(), Some(View::PortForwards(_))) {
+                                        self.stack.push(View::PortForwards(TableState::default()));
                                     }
                                 }
+                                Some(r) => self.go_to(r.clone(), selected.clone()),
                             }
                             None
                         }
@@ -4751,7 +4662,8 @@ impl<'a> App<'a> {
                             }
                         } else {
                             let only = sel.checked_sub(1).map(|i| names[i].clone());
-                            self.logs = open_logs(&self.pods, rt, pod, only);
+                            let logs = open_logs(views::pods(&self.stack), rt, pod, only);
+                            self.stack.extend(logs.map(|l| View::Logs(Box::new(l))));
                         }
                         None
                     }
@@ -4812,125 +4724,116 @@ impl<'a> App<'a> {
             self.modal = Some(Modal::Help(hints));
             return None;
         }
-        if let Some(table) = &mut self.pf_pane {
-            match key.code {
-                KeyCode::Char('d') if ctrl => {
-                    if let Some(i) = table.selected().filter(|i| *i < self.forwards.len()) {
-                        let gone = self.forwards.remove(i); // dropping it stops it
-                        self.message = format!("stopped {}", gone.describe());
+        let below = self.stack.len() - 1; // what is left after closing the top view
+        match self.stack.last_mut() {
+            Some(View::PortForwards(table)) => {
+                match key.code {
+                    KeyCode::Char('d') if ctrl => {
+                        if let Some(i) = table.selected().filter(|i| *i < self.forwards.len()) {
+                            let gone = self.forwards.remove(i); // dropping it stops it
+                            self.message = format!("stopped {}", gone.describe());
+                        }
                     }
+                    KeyCode::Char('y') => {
+                        if let Some(f) = table.selected().and_then(|i| self.forwards.get(i)) {
+                            let url = format!("127.0.0.1:{}", f.local);
+                            self.message = match copy(&mut self.clipboard, &url) {
+                                Ok(()) => format!("copied {url}"),
+                                Err(e) => format!("copy failed: {e:#}"),
+                            };
+                        }
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => table.select_next(),
+                    KeyCode::Char('k') | KeyCode::Up => table.select_previous(),
+                    KeyCode::Char(':') => self.command(),
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        views::truncate(&mut self.stack, self.activity, below)
+                    }
+                    _ => {}
                 }
-                KeyCode::Char('y') => {
-                    if let Some(f) = table.selected().and_then(|i| self.forwards.get(i)) {
-                        let url = format!("127.0.0.1:{}", f.local);
-                        self.message = match copy(&mut self.clipboard, &url) {
-                            Ok(()) => format!("copied {url}"),
+                return None;
+            }
+            Some(View::Yaml(v)) => {
+                match v.handle_key(key) {
+                    Some(Outcome::Close) => views::truncate(&mut self.stack, self.activity, below),
+                    Some(Outcome::Copy(text)) => {
+                        self.message = match copy(&mut self.clipboard, &text) {
+                            Ok(()) => format!("copied {} lines", text.lines().count()),
                             Err(e) => format!("copy failed: {e:#}"),
                         };
                     }
+                    None => {}
                 }
-                KeyCode::Char('j') | KeyCode::Down => table.select_next(),
-                KeyCode::Char('k') | KeyCode::Up => table.select_previous(),
-                KeyCode::Char(':') => {
-                    self.modal = Some(Modal::Command {
-                        query: String::new(),
-                        sel: 0,
-                    })
-                }
-                KeyCode::Esc | KeyCode::Char('q') => self.pf_pane = None,
-                _ => {}
+                return None;
             }
-            return None;
-        }
-        if let Some(v) = &mut self.yaml {
-            match v.handle_key(key) {
-                Some(Outcome::Close) => self.yaml = None,
-                Some(Outcome::Copy(text)) => {
-                    self.message = match copy(&mut self.clipboard, &text) {
-                        Ok(()) => format!("copied {} lines", text.lines().count()),
-                        Err(e) => format!("copy failed: {e:#}"),
-                    };
+            Some(View::Logs(l)) => {
+                if l.handle_key(key) {
+                    views::truncate(&mut self.stack, self.activity, below);
                 }
-                None => {}
+                return None;
             }
-            return None;
-        }
-        if let Some(l) = &mut self.logs {
-            if l.handle_key(key) {
-                self.logs = None;
-            }
-            return None;
-        }
-        if let Some(t) = &mut self.tree {
-            match t.handle_key(key) {
-                Some(tree_view::Act::Close) => self.tree = None,
-                Some(tree_view::Act::Command) => {
-                    self.modal = Some(Modal::Command {
-                        query: String::new(),
-                        sel: 0,
-                    })
-                }
-                None => {}
-            }
-            return None;
-        }
-        if let Some(h) = &mut self.helm {
-            match h.handle_key(key) {
-                Some(helm::Act::Close) => {
-                    self.helm = None;
-                    self.dashboard = Some(dashboard::Dashboard::open(rt, client));
-                }
-                Some(helm::Act::Command) => {
-                    self.modal = Some(Modal::Command {
-                        query: String::new(),
-                        sel: 0,
-                    })
-                }
-                Some(helm::Act::Tree(src)) => {
-                    self.tree = Some(tree_view::TreeView::open(rt, client, src))
-                }
-                Some(helm::Act::Values(name, json)) => {
-                    let empty = json.as_object().is_none_or(|m| m.is_empty());
-                    match serde_yaml_ng::to_value(&json) {
-                        Ok(v) if !empty => self.yaml = Some(YamlView::new(name, v)),
-                        _ => self.message = "no user-supplied values (chart defaults only)".into(),
+            Some(View::Tree(t)) => {
+                match t.handle_key(key) {
+                    Some(tree_view::Act::Close) => {
+                        views::truncate(&mut self.stack, self.activity, below)
                     }
+                    Some(tree_view::Act::Command) => self.command(),
+                    None => {}
                 }
-                None => {}
+                return None;
             }
-            return None;
-        }
-        if let Some(d) = &mut self.dashboard {
-            match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => return self.quit(),
-                KeyCode::Char('j') | KeyCode::Down => d.step(1),
-                KeyCode::Char('k') | KeyCode::Up => d.step(-1),
-                KeyCode::Char(':') => {
-                    self.modal = Some(Modal::Command {
-                        query: String::new(),
-                        sel: 0,
-                    })
+            Some(View::Helm(h)) => {
+                match h.handle_key(key) {
+                    Some(helm::Act::Close) => {
+                        views::truncate(&mut self.stack, self.activity, 1);
+                        let dashboard = dashboard::Dashboard::open(rt, client);
+                        self.stack.push(View::Dashboard(dashboard));
+                    }
+                    Some(helm::Act::Command) => self.command(),
+                    Some(helm::Act::Tree(src)) => {
+                        let tree = tree_view::TreeView::open(rt, client, src);
+                        self.stack.push(View::Tree(tree));
+                    }
+                    Some(helm::Act::Values(name, json)) => {
+                        let empty = json.as_object().is_none_or(|m| m.is_empty());
+                        match serde_yaml_ng::to_value(&json) {
+                            Ok(v) if !empty => self.stack.push(View::Yaml(YamlView::new(name, v))),
+                            _ => {
+                                self.message =
+                                    "no user-supplied values (chart defaults only)".into()
+                            }
+                        }
+                    }
+                    None => {}
                 }
-                KeyCode::Char('i') => {
-                    self.modal = Some(Modal::Images {
-                        title: "Cluster images".into(),
-                        rows: d.images(),
-                        sel: 0,
-                    })
-                }
-                _ => {}
+                return None;
             }
-            return None;
+            Some(View::Dashboard(d)) => {
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => return self.quit(),
+                    KeyCode::Char('j') | KeyCode::Down => d.step(1),
+                    KeyCode::Char('k') | KeyCode::Up => d.step(-1),
+                    KeyCode::Char(':') => self.command(),
+                    KeyCode::Char('i') => {
+                        self.modal = Some(Modal::Images {
+                            title: "Cluster images".into(),
+                            rows: d.images(),
+                            sel: 0,
+                        })
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+            _ => {}
         }
-        if self.generic.is_some() {
-            let action = self.generic.as_mut().and_then(|g| g.handle_key(key));
+        if let Some(View::Generic(view)) = self.stack.last_mut() {
+            let action = view.handle_key(key);
             match action {
                 None => {}
+                // one level up: the list this one was a drill-down from, else the namespaces
                 Some(generic_view::Action::Close) => {
-                    if let Some(g) = self.generic.take() {
-                        self.activity.finish(g.loading);
-                    }
-                    self.generic = self.parked.pop(); // one level up, when this list was a drill-down
+                    views::truncate(&mut self.stack, self.activity, below)
                 }
                 Some(generic_view::Action::Open { targets, path }) => {
                     let types = resource_types.get();
@@ -4939,16 +4842,17 @@ impl<'a> App<'a> {
                         .find_map(|t| Some((resources::find(&types, t.group, t.plural)?, t.keep)));
                     match found {
                         Some((info, keep)) => {
-                            self.parked.extend(self.generic.take());
                             let mut view = open_generic(client, rt, tx, self.activity, info, None, self.state.sort.resource);
                             view.filter = Some(generic_view::Filter { crumbs: path, keep });
-                            self.generic = Some(view);
+                            self.stack.push(View::Generic(Box::new(view)));
                         }
                         None => self.message = "this cluster does not serve that resource type (or discovery is still loading)".into(),
                     }
                 }
                 Some(generic_view::Action::PortForward(key)) => {
-                    if let Some(o) = self.generic.as_ref().and_then(|g| find_in(g.store(), &key)) {
+                    if let Some(o) =
+                        views::generic(&self.stack).and_then(|g| find_in(g.store(), &key))
+                    {
                         let target = port_forward::Target {
                             kind: port_forward::Kind::Service,
                             ns: o.namespace().unwrap_or_default(),
@@ -4969,16 +4873,13 @@ impl<'a> App<'a> {
                     labels,
                     title,
                 }) => {
-                    self.logs = Some(log_view::LogView::group(
-                        client.clone(),
-                        rt.clone(),
-                        scope,
-                        labels,
-                        title,
-                    ));
+                    let logs =
+                        log_view::LogView::group(client.clone(), rt.clone(), scope, labels, title);
+                    self.stack.push(View::Logs(Box::new(logs)));
                 }
                 Some(generic_view::Action::Tree(src)) => {
-                    self.tree = Some(tree_view::TreeView::open(rt, client, src))
+                    let tree = tree_view::TreeView::open(rt, client, src);
+                    self.stack.push(View::Tree(tree));
                 }
                 Some(generic_view::Action::Images { title, rows }) => {
                     self.modal = Some(Modal::Images {
@@ -5013,35 +4914,19 @@ impl<'a> App<'a> {
                 }
 
                 Some(generic_view::Action::Pods { scope, filter }) => {
-                    self.parked.extend(self.generic.take()); // keep the list to come back to
-                    if let Some(old) = self.pods.take() {
-                        self.activity.finish(old.loading);
-                        self.lists.pop();
-                    }
-                    self.pods = Some(open_pods(
-                        client,
-                        rt,
-                        tx,
-                        self.activity,
-                        scope,
-                        Some(filter),
-                    ));
-                    self.lists.push(ListView::sorted(self.state.sort.resource));
+                    let pods = open_pods(client, rt, tx, self.activity, scope, Some(filter));
+                    let list = Listing::view(Some(pods), self.state.sort.resource);
+                    self.stack.push(list);
                 }
                 Some(generic_view::Action::PickNamespace) => {
-                    let current = self.generic.as_ref().and_then(|g| g.scope.clone());
+                    let current = views::generic(&self.stack).and_then(|g| g.scope.clone());
                     self.modal = Some(Modal::Namespaces {
                         query: String::new(),
                         sel: 0,
                         current,
                     });
                 }
-                Some(generic_view::Action::Command) => {
-                    self.modal = Some(Modal::Command {
-                        query: String::new(),
-                        sel: 0,
-                    })
-                }
+                Some(generic_view::Action::Command) => self.command(),
                 Some(generic_view::Action::Copy(text)) => {
                     self.message = match copy(&mut self.clipboard, &text) {
                         Ok(()) => format!("copied {} lines", text.lines().count()),
@@ -5049,9 +4934,7 @@ impl<'a> App<'a> {
                     };
                 }
                 Some(generic_view::Action::Scale(key)) => {
-                    let current = self
-                        .generic
-                        .as_ref()
+                    let current = views::generic(&self.stack)
                         .and_then(|g| find_in(g.store(), &key))
                         .and_then(|o| o.data["spec"]["replicas"].as_u64())
                         .unwrap_or(1);
@@ -5072,7 +4955,7 @@ impl<'a> App<'a> {
                     self.modal = Some(Modal::Trigger { key, yes: false });
                 }
                 Some(generic_view::Action::Suspend(key)) => {
-                    if let Some(g) = &self.generic
+                    if let Some(g) = views::generic(&self.stack)
                         && let Some(cj) = find_in(g.store(), &key)
                     {
                         let suspend = cj.data["spec"]["suspend"] != true;
@@ -5096,9 +4979,9 @@ impl<'a> App<'a> {
                 Some(generic_view::Action::Argo(key, op)) => {
                     use generic_view::ArgoOp;
                     let real = key.rsplit('/').next().unwrap_or(&key).to_string();
-                    if let (ArgoOp::Sync, Some(_)) = (op, &self.generic) {
+                    if let (ArgoOp::Sync, Some(_)) = (op, views::generic(&self.stack)) {
                         self.modal = Some(Modal::ArgoSync { key, yes: false });
-                    } else if let Some(g) = &self.generic {
+                    } else if let Some(g) = views::generic(&self.stack) {
                         let app = find_in(g.store(), &key);
                         let job = match (op, app) {
                             (ArgoOp::Refresh | ArgoOp::HardRefresh, _) => Ok((
@@ -5144,51 +5027,59 @@ impl<'a> App<'a> {
         let mut go_back = false;
         let mut forward_target: Option<String> = None;
         let mut shell_target: Option<(String, Option<String>)> = None; // (pod, this container)
-        let list = self.lists.last_mut().unwrap();
-        if self.cview.is_some() {
+        let mut quit = false;
+        let mut open_dashboard = false;
+        let mut open_yaml: Option<YamlView> = None;
+        let Some(View::Listing(level)) = self.stack.last_mut() else {
+            return None;
+        };
+        let list = &mut level.list;
+        if level.cview.is_some() {
             match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => self.cview = None,
-                KeyCode::Char('j') | KeyCode::Down => self.env_sel.select_next(),
-                KeyCode::Char('k') | KeyCode::Up => self.env_sel.select_previous(),
+                KeyCode::Esc | KeyCode::Char('q') => level.cview = None,
+                KeyCode::Char('j') | KeyCode::Down => level.env_sel.select_next(),
+                KeyCode::Char('k') | KeyCode::Up => level.env_sel.select_previous(),
                 KeyCode::Char('l') => {
-                    logs_target = self
+                    logs_target = level
                         .viewing
                         .clone()
-                        .zip(self.cview.clone())
+                        .zip(level.cview.clone())
                         .map(|(pod, (c, _))| (pod, Some(c)));
                 }
                 KeyCode::Char('s') if ctrl => {
-                    shell_target = self
+                    shell_target = level
                         .viewing
                         .clone()
-                        .zip(self.cview.clone())
+                        .zip(level.cview.clone())
                         .map(|(pod, (c, _))| (pod, Some(c)));
                 }
-                KeyCode::Char('g') => self.env_sel.select_first(),
-                KeyCode::Char('G') => self.env_sel.select_last(),
+                KeyCode::Char('g') => level.env_sel.select_first(),
+                KeyCode::Char('G') => level.env_sel.select_last(),
                 KeyCode::Char('y') => {
                     if let (Some(cd), Some(pod), Some((c, _))) =
-                        (&cdetails, &self.viewing, &self.cview)
+                        (&cdetails, &level.viewing, &level.cview)
                     {
-                        self.yaml = Some(YamlView::new(format!("{pod}/{c}"), cd.yaml.clone()));
+                        open_yaml = Some(YamlView::new(format!("{pod}/{c}"), cd.yaml.clone()));
                     }
                 }
                 _ => {}
             }
-        } else if self.viewing.is_some() {
+        } else if level.viewing.is_some() {
             match key.code {
-                KeyCode::Char('j') | KeyCode::Down if in_pods => self.container_sel.select_next(),
-                KeyCode::Char('k') | KeyCode::Up if in_pods => self.container_sel.select_previous(),
+                KeyCode::Char('j') | KeyCode::Down if in_pods => level.container_sel.select_next(),
+                KeyCode::Char('k') | KeyCode::Up if in_pods => {
+                    level.container_sel.select_previous()
+                }
                 KeyCode::Enter if in_pods => {
                     let rows = details
                         .as_ref()
                         .and_then(|d| d.pod.as_ref())
                         .map(|x| &x.containers);
-                    let i = self.container_sel.selected().unwrap_or(0);
+                    let i = level.container_sel.selected().unwrap_or(0);
                     // select_next can run past the end; the table clamps it only when drawing.
                     if let Some(r) = rows.and_then(|r| r.get(i.min(r.len().saturating_sub(1)))) {
-                        self.cview = Some((r.raw_name.clone(), r.init));
-                        self.env_sel = TableState::default();
+                        level.cview = Some((r.raw_name.clone(), r.init));
+                        level.env_sel = TableState::default();
                     }
                 }
                 KeyCode::Char('s') if ctrl && in_pods => {
@@ -5196,18 +5087,18 @@ impl<'a> App<'a> {
                         .as_ref()
                         .and_then(|d| d.pod.as_ref())
                         .map(|x| &x.containers);
-                    let i = self.container_sel.selected().unwrap_or(0);
+                    let i = level.container_sel.selected().unwrap_or(0);
                     let container = rows
                         .and_then(|r| r.get(i.min(r.len().saturating_sub(1))))
                         .map(|r| r.raw_name.clone());
-                    shell_target = self
+                    shell_target = level
                         .viewing
                         .clone()
                         .zip(container)
                         .map(|(p, c)| (p, Some(c)));
                 }
                 KeyCode::Char('d') if ctrl => {
-                    self.modal = self.viewing.clone().map(|name| Modal::Delete {
+                    self.modal = level.viewing.clone().map(|name| Modal::Delete {
                         names: vec![name],
                         kind: kind.clone(),
                         yes: false,
@@ -5216,16 +5107,16 @@ impl<'a> App<'a> {
                 KeyCode::Char('n') if ctrl && !in_pods => {
                     self.modal = Some(Modal::New(String::new()))
                 }
-                KeyCode::Esc | KeyCode::Char('q' | 'd') => self.viewing = None,
-                KeyCode::Char('e') => edit_target = self.viewing.clone(),
+                KeyCode::Esc | KeyCode::Char('q' | 'd') => level.viewing = None,
+                KeyCode::Char('e') => edit_target = level.viewing.clone(),
                 KeyCode::Char('l') if in_pods => {
-                    logs_target = self.viewing.clone().map(|p| (p, None))
+                    logs_target = level.viewing.clone().map(|p| (p, None))
                 }
-                KeyCode::Char('f') if ctrl && in_pods => forward_target = self.viewing.clone(),
-                KeyCode::Char('y') => yaml_target = self.viewing.clone(),
+                KeyCode::Char('f') if ctrl && in_pods => forward_target = level.viewing.clone(),
+                KeyCode::Char('y') => yaml_target = level.viewing.clone(),
                 _ => {}
             }
-        } else if self.typing {
+        } else if level.typing {
             match key.code {
                 KeyCode::Char(c) if !ctrl => {
                     list.query.push(c);
@@ -5235,10 +5126,10 @@ impl<'a> App<'a> {
                     list.query.pop();
                     list.table.select_first();
                 }
-                KeyCode::Enter => self.typing = false, // keep filter, go back to navigating
+                KeyCode::Enter => level.typing = false, // keep filter, go back to navigating
                 KeyCode::Esc => {
                     list.query.clear();
-                    self.typing = false;
+                    level.typing = false;
                 }
                 _ => {}
             }
@@ -5266,7 +5157,7 @@ impl<'a> App<'a> {
                     self.modal = Some(Modal::New(String::new()))
                 }
                 KeyCode::Char('n') if ctrl => {
-                    let current = self.pods.as_ref().and_then(|p| p.scope.clone());
+                    let current = level.pods.as_ref().and_then(|p| p.scope.clone());
                     self.modal = Some(Modal::Namespaces {
                         query: String::new(),
                         sel: 0,
@@ -5277,7 +5168,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('s') if ctrl && in_pods => {
                     shell_target = selected.clone().map(|p| (p, None));
                 }
-                KeyCode::Char('/') => self.typing = true,
+                KeyCode::Char('/') => level.typing = true,
                 KeyCode::Char(':') => {
                     self.modal = Some(Modal::Command {
                         query: String::new(),
@@ -5288,8 +5179,8 @@ impl<'a> App<'a> {
                 KeyCode::Char('<') => list.sort_col = list.sort_col.step(-1),
                 KeyCode::Char('A') => list.ascending = !list.ascending,
                 KeyCode::Char('d') => {
-                    self.viewing = selected.clone();
-                    self.container_sel.select_first();
+                    level.viewing = selected.clone();
+                    level.container_sel.select_first();
                 }
                 KeyCode::Char('y') => yaml_target = selected.clone(),
                 KeyCode::Char('e') => edit_target = selected.clone(),
@@ -5297,7 +5188,7 @@ impl<'a> App<'a> {
                 KeyCode::Enter if !in_pods => enter_pods = selected.clone(),
                 KeyCode::Enter => {
                     // one container: straight to its logs; several: ask which
-                    let names = self
+                    let names = level
                         .pods
                         .as_ref()
                         .and_then(|p| find_in(&p.store, selected.as_deref()?))
@@ -5317,12 +5208,12 @@ impl<'a> App<'a> {
                     }
                 }
                 KeyCode::Char('q') if in_pods => go_back = true,
-                KeyCode::Char('q') => return self.quit(),
+                KeyCode::Char('q') => quit = true,
                 KeyCode::Esc if list.query.is_empty() => {
                     if in_pods {
                         go_back = true;
                     } else {
-                        self.dashboard = Some(dashboard::Dashboard::open(rt, client)); // the root screen
+                        open_dashboard = true; // the root screen
                     }
                 }
                 KeyCode::Esc => list.query.clear(), // first Esc drops the filter
@@ -5332,7 +5223,16 @@ impl<'a> App<'a> {
             }
         }
 
-        let forward_pod = forward_target.and_then(|n| find_in(&self.pods.as_ref()?.store, &n));
+        self.stack.extend(open_yaml.map(View::Yaml));
+        if quit {
+            return self.quit();
+        }
+        if open_dashboard {
+            let dashboard = dashboard::Dashboard::open(rt, client);
+            self.stack.push(View::Dashboard(dashboard));
+        }
+        let level = views::pods(&self.stack);
+        let forward_pod = forward_target.and_then(|n| find_in(&level?.store, &n));
         if let Some(o) = forward_pod {
             let target = port_forward::Target {
                 kind: port_forward::Kind::Pod,
@@ -5343,7 +5243,8 @@ impl<'a> App<'a> {
             self.modal = Some(Modal::PortForward(dialog));
         }
         if let Some((name, only)) = logs_target {
-            self.logs = open_logs(&self.pods, rt, name, only);
+            let logs = open_logs(views::pods(&self.stack), rt, name, only);
+            self.stack.extend(logs.map(|l| View::Logs(Box::new(l))));
         }
         if let Some((pod, container)) = shell_target.filter(|_| {
             let blocked = readonly();
@@ -5354,9 +5255,7 @@ impl<'a> App<'a> {
         }) {
             let names = match container {
                 Some(c) => vec![c],
-                None => self
-                    .pods
-                    .as_ref()
+                None => views::pods(&self.stack)
                     .and_then(|p| find_in(&p.store, &pod))
                     .map(|o| container_names(&o))
                     .unwrap_or_default(),
@@ -5378,22 +5277,22 @@ impl<'a> App<'a> {
             }
         }
         if go_back {
-            if let Some(p) = self.pods.take() {
-                self.activity.finish(p.loading); // dropping `p` aborts its watcher
-            }
-            self.lists.pop();
-            self.generic = self.parked.pop(); // back to the list we came from, if any
+            // back to the list we came from
+            let below = self.stack.len() - 1;
+            views::truncate(&mut self.stack, self.activity, below);
         }
         if let Some(ns) = enter_pods {
-            self.pods = Some(open_pods(client, rt, tx, self.activity, Some(ns), None));
-            self.lists.push(ListView::sorted(self.state.sort.resource));
+            let pods = open_pods(client, rt, tx, self.activity, Some(ns), None);
+            let list = Listing::view(Some(pods), self.state.sort.resource);
+            self.stack.push(list);
         }
         if let Some(name) = yaml_target {
-            let value = match &self.pods {
+            let value = match views::pods(&self.stack) {
                 Some(p) => find_in(&p.store, &name).and_then(|o| serde_yaml_ng::to_value(&*o).ok()),
                 None => find_in(store, &name).and_then(|o| serde_yaml_ng::to_value(&*o).ok()),
             };
-            self.yaml = value.map(|v| YamlView::new(name, v));
+            self.stack
+                .extend(value.map(|v| View::Yaml(YamlView::new(name, v))));
         }
         if let Some(name) = edit_target.filter(|_| {
             let blocked = readonly();
@@ -5402,7 +5301,7 @@ impl<'a> App<'a> {
             }
             !blocked
         }) {
-            let target = match &self.pods {
+            let target = match views::pods(&self.stack) {
                 Some(_) => EditTarget::Pod,
                 None => EditTarget::Namespace,
             };
@@ -5471,7 +5370,7 @@ impl App<'_> {
         open_shell(
             terminal,
             context,
-            &self.pods,
+            views::pods(&self.stack),
             pod,
             container,
             &mut self.message,
@@ -5480,7 +5379,11 @@ impl App<'_> {
 
     fn edit(&mut self, terminal: &mut DefaultTerminal, target: EditTarget, name: &str) {
         let (rt, tx) = (self.rt, self.tx);
-        match (target, &self.generic, &self.pods) {
+        match (
+            target,
+            views::generic(&self.stack),
+            views::pods(&self.stack),
+        ) {
             (EditTarget::Generic, Some(g), _) => edit_flow(
                 terminal,
                 rt,

@@ -55,7 +55,7 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
 }
 
 fn highlighted(app: &App, snap: &Snapshot) -> Option<String> {
-    match &app.generic {
+    match views::generic(&app.stack) {
         Some(g) => g.highlighted(),
         None => snap.selected.clone(),
     }
@@ -199,13 +199,13 @@ fn a_resource_command_leaves_a_workloads_pods() {
         assert_eq!(h.app.state.resource.name, "deployments");
         h.key(KeyCode::Enter);
         h.row("web-1");
-        assert!(h.app.pods.as_ref().is_some_and(|p| p.filter.is_some()));
+        assert!(views::pods(&h.app.stack).is_some_and(|p| p.filter.is_some()));
         assert_eq!(
             h.app.state.resource.name, "deployments",
             "a detour is not remembered"
         );
         h.open("po");
-        assert!(h.app.pods.as_ref().is_some_and(|p| p.filter.is_none()));
+        assert!(views::pods(&h.app.stack).is_some_and(|p| p.filter.is_none()));
         assert_eq!(h.app.state.resource.name, "pods");
     });
 }
@@ -309,7 +309,7 @@ fn esc_from_a_workloads_pods_returns_to_the_searched_list() {
         h.key(KeyCode::Enter);
         h.row("web-1");
         h.key(KeyCode::Esc);
-        assert_eq!(h.app.generic.as_ref().unwrap().list.query, "we");
+        assert_eq!(views::generic(&h.app.stack).unwrap().list.query, "we");
         h.key(KeyCode::Esc); // drops the search
         h.key(KeyCode::Esc);
         assert_eq!(h.crumbs(), "Namespaces");
@@ -374,7 +374,10 @@ fn a_command_for_the_open_pod_list_keeps_its_search() {
         h.text("we");
         h.key(KeyCode::Enter);
         h.open("po");
-        assert_eq!(h.app.pods.as_ref().unwrap().scope.as_deref(), Some("apps"));
+        assert_eq!(
+            views::pods(&h.app.stack).unwrap().scope.as_deref(),
+            Some("apps")
+        );
         h.key(KeyCode::Esc); // the search survived, so this drops it
         assert_eq!(h.crumbs(), "Namespaces > apps > Pods");
     });
