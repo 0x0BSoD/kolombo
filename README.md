@@ -43,6 +43,8 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   runs a CronJob now (asks first), `S` suspends or resumes it.
 - **Nodes** with gauges for CPU, memory and pod count, roles, version, IP and OS image.
   `Enter` shows the pods running on that node.
+- **Details of any object** (`d`): its info, `status.conditions` and events. `j` `k` scroll the
+  events. Listing events needs RBAC permission; without it the section says so.
 - **Pod details**: containers with state and last termination, conditions, events, labels and
   annotations. `Enter` on a container shows its full spec (command, args, env sources, ports,
   mounts, probes, resources, security context) and, with metrics-server, CPU and memory graphs.

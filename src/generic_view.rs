@@ -11,6 +11,10 @@ use crate::{
     field, labels_of, render_details, render_list, status_span, visible_items, watch,
     yaml_view::{Outcome, YamlView},
 };
+use crate::{
+    ObjectExtra,
+    events::{self, EventWatch},
+};
 use crate::{net_panes, nodes, panes};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use k8s_openapi::api::core::v1::Pod;
@@ -109,6 +113,8 @@ pub struct GenericView {
     pub loading: u64, // Activity id of the "loading" spinner
     pub list: ListView,
     viewing: Option<String>,
+    rt: tokio::runtime::Handle,
+    events: Option<EventWatch>, // of the object in the details view
     yaml: Option<YamlView>,
     pub typing: bool,
     pub filter: Option<Filter>,     // set when this list is a drill-down
@@ -290,6 +296,8 @@ impl GenericView {
             loading,
             list: ListView::sorted(sort),
             viewing: None,
+            rt: rt.clone(),
+            events: None,
             yaml: None,
             typing: false,
             filter: None,
@@ -443,6 +451,7 @@ impl GenericView {
         let items = self.items();
         self.list.waiting = !self.watch.listed();
         self.list.prune(&items);
+        self.follow_events();
         if let Some(y) = &mut self.yaml {
             y.render(frame, area, status);
             return;
@@ -458,12 +467,17 @@ impl GenericView {
                         .pods
                         .as_ref()
                         .map_or(0, |p| nodes::pod_counts(p).get(key).copied().unwrap_or(0));
+                    let extra = self.events.as_mut().map(|events| ObjectExtra {
+                        conditions: events::conditions(&o),
+                        events,
+                    });
                     return render_details(
                         frame,
                         area,
                         &details_of(&self.info, &o, usage.as_ref(), pods),
                         &mut TableState::default(),
                         status,
+                        extra,
                     );
                 }
                 None => self.viewing = None, // deleted while open
@@ -502,6 +516,26 @@ impl GenericView {
         }
     }
 
+    /// Watch the events of the object whose details are open, and no other.
+    fn follow_events(&mut self) {
+        if self.events.as_ref().map(|e| &e.key) == self.viewing.as_ref() {
+            return;
+        }
+        self.events = self.viewing.as_ref().and_then(|key| {
+            let object = crate::find_in(&self.store, key)?;
+            let (kind, group) = (&self.info.kind, &self.info.group);
+            let key = key.clone();
+            Some(EventWatch::open(
+                &self.rt,
+                &self.client,
+                key,
+                &object,
+                kind,
+                group,
+            ))
+        });
+    }
+
     /// The key of the highlighted row, in the order the list shows.
     fn selected(&self) -> Option<String> {
         let items = self.items();
@@ -534,6 +568,19 @@ impl GenericView {
         }
         let node = nodes::is_nodes(&self.info);
         if let Some(k) = self.viewing.clone() {
+            if let Some(events) = &mut self.events {
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        events.scroll.select_next();
+                        return None;
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        events.scroll.select_previous();
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
             match key.code {
                 KeyCode::Char('d') if ctrl => return Some(Action::Delete(vec![k])),
                 KeyCode::Char('e') => return Some(Action::Edit(k)),

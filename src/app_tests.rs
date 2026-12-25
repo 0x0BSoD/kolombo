@@ -4,7 +4,8 @@ use super::*;
 use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyEvent};
 
 const POD: &str = r#"{"metadata": {"name": "web-1", "namespace": "apps", "labels": {"app": "web"}}, "spec": {"containers": [{"name": "c"}]}, "status": {"phase": "Running"}}"#;
-const DEPLOYMENT: &str = r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "apps"}, "spec": {"selector": {"matchLabels": {"app": "web"}}}}"#;
+const DEPLOYMENT: &str = r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "apps"}, "spec": {"selector": {"matchLabels": {"app": "web"}}}, "status": {"conditions": [{"type": "Available", "status": "False", "reason": "MinimumReplicasUnavailable", "message": "not enough replicas"}]}}"#;
+const EVENT: &str = r#"{"metadata": {"name": "web.1", "namespace": "apps"}, "involvedObject": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}, "type": "Warning", "reason": "FailedCreate", "message": "quota exceeded"}"#;
 
 /// Namespaces, one pod, one deployment and enough discovery for `:`. Deletes never answer.
 fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)> {
@@ -43,6 +44,9 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
                 &[r#"{"metadata": {"name": "apps"}, "status": {"phase": "Active"}}"#],
             )),
             p if p.ends_with("/pods") => Some(crate::fake::list("Pod", &[POD])),
+            p if p.ends_with("/events") && uri.contains("Deployment") => {
+                Some(crate::fake::list("Event", &[EVENT]))
+            }
             p if p.ends_with("/events") => Some(crate::fake::list("Event", &[])),
             p if p.ends_with("/deployments") && forbid_deployments => {
                 Some(crate::fake::status(403, "deployments is forbidden"))
@@ -439,5 +443,25 @@ fn crumbs_name_what_an_overlay_was_opened_from() {
         h.key(KeyCode::Enter); // its pods: a filtered list is still a resource level
         h.row("web-1");
         assert_eq!(h.app.state.open, state::Level::Resource);
+    });
+}
+
+#[test]
+fn details_of_any_object_show_its_conditions_and_events() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("deploy");
+        h.row("web");
+        h.key(KeyCode::Char('d'));
+        for _ in 0..300 {
+            h.frame();
+            if h.screen().contains("quota exceeded") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for text in ["quota exceeded", "FailedCreate", "not enough replicas"] {
+            assert!(h.screen().contains(text), "{text}: {}", h.screen());
+        }
     });
 }

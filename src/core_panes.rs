@@ -656,19 +656,6 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
                         .unwrap_or_else(|| "Filesystem".into()),
                 ),
             ));
-            let conditions: Vec<Vec<Span>> = st["conditions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|c| {
-                    vec![
-                        mark(c["status"] == "True"),
-                        Span::raw(format!(" {}  ", text(&c["type"]))),
-                        Span::styled(text(&c["message"]), DIM),
-                    ]
-                })
-                .collect();
-            rows.extend(lines("Conditions", conditions));
         }
         Pane::Pv => {
             rows.push(field(

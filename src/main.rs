@@ -7,6 +7,7 @@ mod container_view;
 mod core_panes;
 mod dashboard;
 mod drain;
+mod events;
 #[cfg(test)]
 mod fake;
 mod generic_view;
@@ -581,6 +582,30 @@ fn condition_rows(pod: &Pod) -> Vec<CondRow> {
         .collect()
 }
 
+/// One event as a table row, with its time to sort by.
+fn event_row(e: &KubeEvent) -> (i64, EventRow) {
+    let at = e
+        .last_timestamp
+        .as_ref()
+        .map(|t| t.0.as_second())
+        .or(e.event_time.as_ref().map(|t| t.0.as_second()))
+        .unwrap_or_else(|| created_secs(&e.metadata));
+    let count = e
+        .count
+        .filter(|c| *c > 1)
+        .map_or(String::new(), |c| format!(" (x{c})"));
+    let row = EventRow {
+        age: format!(
+            "{}{count}",
+            format_age(jiff::Timestamp::now().as_second() - at)
+        ),
+        kind: e.type_.clone().unwrap_or_default(),
+        reason: e.reason.clone().unwrap_or_default(),
+        message: sanitize::clean(&e.message.clone().unwrap_or_default().replace('\n', " ")),
+    };
+    (at, row)
+}
+
 /// Events about this pod from the namespace's event informer, newest first.
 fn pod_events(pod: &Pod, store: &Store<KubeEvent>) -> Vec<EventRow> {
     let (name, uid) = (pod.name_any(), pod.metadata.uid.as_deref());
@@ -591,28 +616,7 @@ fn pod_events(pod: &Pod, store: &Store<KubeEvent>) -> Vec<EventRow> {
             e.involved_object.name.as_deref() == Some(&name)
                 && (uid.is_none() || e.involved_object.uid.as_deref() == uid)
         })
-        .map(|e| {
-            let at = e
-                .last_timestamp
-                .as_ref()
-                .map(|t| t.0.as_second())
-                .or(e.event_time.as_ref().map(|t| t.0.as_second()))
-                .unwrap_or_else(|| created_secs(&e.metadata));
-            let count = e
-                .count
-                .filter(|c| *c > 1)
-                .map_or(String::new(), |c| format!(" (x{c})"));
-            let row = EventRow {
-                age: format!(
-                    "{}{count}",
-                    format_age(jiff::Timestamp::now().as_second() - at)
-                ),
-                kind: e.type_.clone().unwrap_or_default(),
-                reason: e.reason.clone().unwrap_or_default(),
-                message: sanitize::clean(&e.message.clone().unwrap_or_default().replace('\n', " ")),
-            };
-            (at, row)
-        })
+        .map(|e| event_row(e))
         .collect();
     found.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     found.into_iter().map(|(_, r)| r).collect()
@@ -1308,9 +1312,22 @@ fn render_header(frame: &mut Frame, area: Rect, info: &HeaderInfo, crumbs: &[Str
     frame.render_widget(Paragraph::new(help), trail);
 }
 
+/// What a generic object's details show besides its own fields.
+struct ObjectExtra<'a> {
+    conditions: Vec<events::Condition>,
+    events: &'a mut events::EventWatch,
+}
+
 /// Details pane. Namespaces: info + labels + annotations. Pods: info and conditions on top,
 /// containers, events, and small labels/annotations tables at the bottom.
-fn render_details(frame: &mut Frame, area: Rect, d: &Details, sel: &mut TableState, message: &str) {
+fn render_details(
+    frame: &mut Frame,
+    area: Rect,
+    d: &Details,
+    sel: &mut TableState,
+    message: &str,
+    object: Option<ObjectExtra>,
+) {
     let dim = Style::new().fg(crate::theme::DIM);
     let head = Style::new().add_modifier(Modifier::BOLD).fg(Color::Yellow);
     let outer = Block::bordered()
@@ -1322,8 +1339,9 @@ fn render_details(frame: &mut Frame, area: Rect, d: &Details, sel: &mut TableSta
         Paragraph::new(d.info.clone()).block(Block::bordered().border_style(dim).title(" Info "));
 
     if let Some(n) = &d.node {
-        let [top, conds, meta] = Layout::vertical([
+        let [top, conds, events, meta] = Layout::vertical([
             Constraint::Length(d.info.len().max(6) as u16 + 2),
+            Constraint::Length(n.conditions.len() as u16 + 3),
             Constraint::Fill(1),
             Constraint::Length(7),
         ])
@@ -1370,11 +1388,41 @@ fn render_details(frame: &mut Frame, area: Rect, d: &Details, sel: &mut TableSta
             .block(Block::bordered().border_style(dim).title(" Conditions ")),
             conds,
         );
+        if let Some(o) = object {
+            o.events.render(frame, events);
+        }
         let [labels, annotations] =
             Layout::horizontal([Constraint::Percentage(50), Constraint::Fill(1)]).areas(meta);
         frame.render_widget(map_table("Labels", &d.meta.labels, 4), labels);
         frame.render_widget(
             map_table("Annotations", &d.meta.annotations, 4),
+            annotations,
+        );
+        return;
+    }
+
+    if let (None, Some(o)) = (&d.pod, object) {
+        let conditions = match o.conditions.len() {
+            0 => 0,
+            n => n.min(8) as u16 + 3,
+        };
+        let [info, conds, events, meta] = Layout::vertical([
+            Constraint::Length(d.info.len() as u16 + 2),
+            Constraint::Length(conditions),
+            Constraint::Min(6),
+            Constraint::Length(6),
+        ])
+        .areas(inner);
+        frame.render_widget(info_box, info);
+        if conditions > 0 {
+            events::render_conditions(frame, conds, &o.conditions);
+        }
+        o.events.render(frame, events);
+        let [labels, annotations] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Fill(1)]).areas(meta);
+        frame.render_widget(map_table("Labels", &d.meta.labels, 3), labels);
+        frame.render_widget(
+            map_table("Annotations", &d.meta.annotations, 3),
             annotations,
         );
         return;
@@ -4059,7 +4107,7 @@ impl<'a> App<'a> {
                         status,
                     );
                 } else if let Some(d) = &details {
-                    render_details(frame, body, d, &mut l.container_sel, status);
+                    render_details(frame, body, d, &mut l.container_sel, status, None);
                 } else {
                     let kind = metrics
                         .as_deref()
