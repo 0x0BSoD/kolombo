@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod app_tests;
+mod apply;
 mod argo_panes;
 mod batch_panes;
 mod capi_panes;
@@ -880,6 +881,12 @@ const HELM_HINTS: Hints = &[
     ("Esc/q", "dashboard"),
 ];
 const HISTORY_HINTS: Hints = &[("Enter", "roll back"), ("j/k", "move"), ("Esc/q", "back")];
+const APPLY_HINTS: Hints = &[
+    ("Enter", "apply"),
+    ("F", "force"),
+    ("j/k", "scroll"),
+    ("Esc/q", "back"),
+];
 const ISSUE_HINTS: Hints = &[
     ("Enter", "open"),
     ("j/k", "move"),
@@ -2341,6 +2348,12 @@ enum Modal {
         sel: usize, // the container to debug
         image: String,
     },
+    ApplyFile(String), // the path being typed
+    Apply {
+        objects: usize,
+        force: bool,
+        yes: bool,
+    },
     Notice(String), // stays until dismissed
     Contexts {
         query: String,
@@ -2882,6 +2895,34 @@ fn render_modal(
             frame.render_widget(Clear, area);
             frame.render_widget(paragraph, area);
         }
+        Modal::ApplyFile(path) => {
+            let area = frame
+                .area()
+                .centered(Constraint::Percentage(70), Constraint::Length(3));
+            frame.render_widget(Clear, area);
+            frame.render_widget(
+                Paragraph::new(path.as_str()).block(
+                    Block::bordered().title(" YAML file to apply (Enter preview, Esc cancel) "),
+                ),
+                area,
+            );
+            frame.set_cursor_position((area.x + 1 + path.chars().count() as u16, area.y + 1));
+        }
+        Modal::Apply {
+            objects,
+            force,
+            yes,
+        } => render_confirm(
+            frame,
+            " Apply (y/n, Enter) ",
+            format!("Apply {objects} object(s) to the cluster?"),
+            if *force {
+                "fields owned by others are taken over"
+            } else {
+                "server-side apply, as previewed"
+            },
+            *yes,
+        ),
         Modal::Rollback { of, to, yes } => render_confirm(
             frame,
             " Roll back (y/n, Enter) ",
@@ -3850,6 +3891,7 @@ impl<'a> App<'a> {
                 | resources::Target::Dashboard
                 | resources::Target::Helm
                 | resources::Target::Issues
+                | resources::Target::Apply
                 | resources::Target::PortForwards => {}
                 resources::Target::Generic => {
                     let view = open_generic(
@@ -3972,6 +4014,19 @@ impl<'a> App<'a> {
         });
     }
 
+    /// Read the file and show what applying it would change.
+    fn open_apply(&mut self, path: &str) {
+        let namespace = match views::level(&self.stack) {
+            View::Generic(g) => g.scope.clone(),
+            View::Listing(l) => l.pods.as_ref().and_then(|p| p.scope.clone()),
+            _ => None,
+        };
+        match apply::ApplyView::open(self.rt, self.client, path.trim(), namespace) {
+            Ok(view) => self.stack.push(View::Apply(Box::new(view))),
+            Err(e) => self.message = format!("cannot apply {path}: {e}"),
+        }
+    }
+
     /// Open the `:` popup.
     fn command(&mut self) {
         self.modal = Some(Modal::Command {
@@ -4039,6 +4094,7 @@ impl<'a> App<'a> {
                 self.state.sort.resource,
             )))),
             resources::Target::Pods
+            | resources::Target::Apply // opened by the `:` popup itself
             | resources::Target::Namespaces
             | resources::Target::PortForwards => None,
         };
@@ -4384,6 +4440,7 @@ impl<'a> App<'a> {
             Some(View::Tree(t)) => t.render(frame, body, status),
             Some(View::Helm(h)) => h.render(frame, body, status),
             Some(View::Dashboard(d)) => d.render(frame, body, info, status),
+            Some(View::Apply(a)) => a.render(frame, body, status),
             Some(View::History(h)) => h.render(frame, body, status),
             Some(View::Issues(i)) => i.render(frame, body, status),
             Some(View::Generic(g)) => g.render(frame, body, status),
@@ -4702,6 +4759,49 @@ impl<'a> App<'a> {
                         image,
                     })
                 }
+                Modal::ApplyFile(mut path) => match key.code {
+                    KeyCode::Enter if !path.is_empty() => {
+                        self.open_apply(&path);
+                        None
+                    }
+                    KeyCode::Esc => None,
+                    KeyCode::Char(c) if !ctrl => {
+                        path.push(c);
+                        Some(Modal::ApplyFile(path))
+                    }
+                    KeyCode::Backspace => {
+                        path.pop();
+                        Some(Modal::ApplyFile(path))
+                    }
+                    _ => Some(Modal::ApplyFile(path)),
+                },
+                Modal::Apply {
+                    objects,
+                    force,
+                    yes,
+                } => match key.code {
+                    code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
+                        if let Some(View::Apply(view)) = self.stack.last_mut() {
+                            let work = view.start();
+                            let label = format!("applying {}", view.file);
+                            spawn_op(rt, tx, self.activity, label, work);
+                        }
+                        None
+                    }
+                    KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => None,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l') => {
+                        Some(Modal::Apply {
+                            objects,
+                            force,
+                            yes: !yes,
+                        })
+                    }
+                    _ => Some(Modal::Apply {
+                        objects,
+                        force,
+                        yes,
+                    }),
+                },
                 Modal::Notice(text) => match key.code {
                     KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => None,
                     _ => Some(Modal::Notice(text)),
@@ -5008,6 +5108,14 @@ impl<'a> App<'a> {
                                         self.stack.push(View::PortForwards(TableState::default()));
                                     }
                                 }
+                                Some(r) if r.target() == resources::Target::Apply => {
+                                    if readonly() {
+                                        self.message = "read-only mode: apply is disabled".into();
+                                    } else {
+                                        self.modal = Some(Modal::ApplyFile(String::new()));
+                                        return None; // or the `:` popup's closing would drop it
+                                    }
+                                }
                                 Some(r) => self.go_to(r.clone(), selected.clone()),
                             }
                             None
@@ -5222,6 +5330,22 @@ impl<'a> App<'a> {
                     }
                     Some(history::Act::Rollback(of, to)) => {
                         self.modal = Some(Modal::Rollback { of, to, yes: false })
+                    }
+                    None => {}
+                }
+                return None;
+            }
+            Some(View::Apply(a)) => {
+                match a.handle_key(key) {
+                    Some(apply::Act::Close) => {
+                        views::truncate(&mut self.stack, self.activity, below)
+                    }
+                    Some(apply::Act::Confirm { changes, force }) => {
+                        self.modal = Some(Modal::Apply {
+                            objects: changes,
+                            force,
+                            yes: false,
+                        })
                     }
                     None => {}
                 }

@@ -40,8 +40,13 @@ pub fn list(kind: &str, items: &[&str]) -> (u16, String) {
 }
 
 pub fn status(code: u16, message: &str) -> (u16, String) {
+    let reason = match code {
+        404 => "NotFound",
+        409 => "Conflict",
+        _ => "Forbidden",
+    };
     let body = format!(
-        r#"{{"kind": "Status", "apiVersion": "v1", "status": "Failure", "message": "{message}", "reason": "Forbidden", "code": {code}}}"#
+        r#"{{"kind": "Status", "apiVersion": "v1", "status": "Failure", "message": "{message}", "reason": "{reason}", "code": {code}}}"#
     );
     (code, body)
 }

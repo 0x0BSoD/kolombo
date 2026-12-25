@@ -67,6 +67,10 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   container cannot be removed again until the pod is deleted.
 - **YAML pane** with highlighting, folding, vim keys, visual selection and copy. On a Secret, `x` decodes
   `data`; copying then puts the plain value on the clipboard.
+- **Apply a YAML file** (`:apply`, then the path): first a server-side dry run with a diff per object,
+  then, after a yes, the apply itself with the text that was previewed. Fields owned by others are
+  reported as conflicts; `F` takes them over. Secret values are hidden in the diff. A document without
+  a namespace goes to the namespace of the open list, else the one of the kubeconfig context.
 - **Edit in `$EDITOR`**, delete with confirmation, create namespaces. If an edit cannot be saved (bad YAML,
   a conflict, a rejected field), the file is kept and the message says where it is.
 - **Cordon, uncordon and drain** (with the usual `kubectl drain` options).

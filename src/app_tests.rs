@@ -18,6 +18,8 @@ const INGRESS: &str = r#"{"apiVersion": "networking.k8s.io/v1", "kind": "Ingress
 const OLD_SET: &str = r#"{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "web-1", "namespace": "apps", "annotations": {"deployment.kubernetes.io/revision": "1"}, "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web", "uid": "dep"}]}, "spec": {"selector": {}, "template": {"spec": {"containers": [{"name": "c", "image": "web:1"}]}}}}"#;
 const NEW_SET: &str = r#"{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "web-2", "namespace": "apps", "annotations": {"deployment.kubernetes.io/revision": "2"}, "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web", "uid": "dep"}]}, "spec": {"selector": {}, "template": {}}}"#;
 
+const CONFIG: &str = r#"{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "settings", "namespace": "apps"}, "data": {"level": "info"}}"#;
+
 /// Namespaces, one pod, one deployment and enough discovery for `:`. Deletes never answer.
 fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)> {
     move |uri: &str| {
@@ -41,6 +43,7 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
                 "v1",
                 &[
                     resource("pods", "Pod", "po"),
+                    resource("configmaps", "ConfigMap", "cm"),
                     resource("namespaces", "Namespace", "ns"),
                 ]
                 .join(","),
@@ -74,6 +77,11 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
                 Some(crate::fake::list("StatefulSet", &[]))
             }
             p if p.ends_with("/jobs") => Some(crate::fake::list("Job", &[FAILED_JOB])),
+            "/api/v1/namespaces/apps/configmaps/settings" => Some((200, CONFIG.into())),
+            // does not exist: a GET (no query) finds nothing, a PATCH creates it
+            "/api/v1/namespaces/apps/configmaps/fresh" if uri.contains('?') => {
+                Some((200, CONFIG.replace("settings", "fresh")))
+            }
             "/api/v1/namespaces" => Some(crate::fake::list(
                 "Namespace",
                 &[r#"{"metadata": {"name": "apps"}, "status": {"phase": "Active"}}"#],
@@ -787,4 +795,88 @@ fn a_debug_container_is_asked_for_and_refused_in_read_only_mode() {
             Some(Flow::Debug { container, image, .. }) if container == "c" && image == "busybox-dbg"
         ));
     });
+}
+
+#[test]
+fn apply_previews_as_a_dry_run_and_sends_the_change_only_after_yes() {
+    let file = std::env::temp_dir().join(format!("kolombo-apply-{}.yaml", std::process::id()));
+    std::fs::write(
+        &file,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: settings, namespace: apps}\ndata: {level: debug}\n",
+    )
+    .unwrap();
+    with_app(false, |h| {
+        h.row("apps");
+        set_readonly(true);
+        h.open("apply");
+        assert!(h.app.modal.is_none());
+        set_readonly(false);
+        h.open("apply");
+        h.text(file.to_str().unwrap());
+        h.key(KeyCode::Enter);
+        for _ in 0..300 {
+            h.frame();
+            if h.screen().contains("Enter applies") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // the fake answers the dry run with the live object: nothing changes, nothing to confirm
+        assert!(
+            h.screen().contains("ConfigMap apps/settings"),
+            "{}",
+            h.screen()
+        );
+        let writes = |h: &Harness| {
+            let sent = h.sent.lock().unwrap();
+            sent.iter().filter(|r| !r.1.contains("dryRun")).count()
+        };
+        assert!(
+            !h.sent.lock().unwrap().is_empty(),
+            "a dry run was asked for"
+        );
+        assert_eq!(writes(h), 0);
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Namespaces");
+    });
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn apply_creates_only_after_the_answer() {
+    let file = std::env::temp_dir().join(format!("kolombo-new-{}.yaml", std::process::id()));
+    let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: fresh, namespace: apps}\n";
+    std::fs::write(&file, yaml).unwrap();
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("apply");
+        h.text(file.to_str().unwrap());
+        h.key(KeyCode::Enter);
+        let wait = |h: &mut Harness, text: &str| {
+            for _ in 0..300 {
+                h.frame();
+                if h.screen().contains(text) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no {text}: {}", h.screen());
+        };
+        wait(h, "would be created");
+        // changing the file now must not change what is applied
+        std::fs::write(
+            &file,
+            "apiVersion: v1\nkind: Namespace\nmetadata: {name: other}\n",
+        )
+        .unwrap();
+        h.key(KeyCode::Enter);
+        assert!(h.screen().contains("Apply 1 object(s)"), "{}", h.screen());
+        h.key(KeyCode::Char('y'));
+        wait(h, "apps/fresh: applied");
+        let sent = h.sent.lock().unwrap();
+        let real: Vec<_> = sent.iter().filter(|r| !r.1.contains("dryRun")).collect();
+        assert_eq!(real.len(), 1, "{sent:?}");
+        assert!(real[0].2.contains("fresh"), "{}", real[0].2);
+    });
+    std::fs::remove_file(file).unwrap();
 }
