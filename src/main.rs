@@ -17,6 +17,7 @@ mod issues;
 mod log_view;
 mod net_panes;
 mod nodes;
+mod object_tree;
 mod ops_panes;
 mod panes;
 mod port_forward;
@@ -893,6 +894,7 @@ const SERVICE_HINTS: Hints = &[
     ("Enter", "pods"),
     ("l", "logs"),
     ("^f", "port forward"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -909,6 +911,7 @@ const SERVICE_HINTS_NS: Hints = &[
     ("l", "logs"),
     ("^f", "port forward"),
     ("^n", "namespace"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -1030,6 +1033,7 @@ const CRONJOB_HINTS_NS: Hints = &[
     ("t", "run now"),
     ("S", "suspend/resume"),
     ("^n", "namespace"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -1042,6 +1046,7 @@ const CRONJOB_HINTS: Hints = &[
     ("Enter", "jobs"),
     ("t", "run now"),
     ("S", "suspend/resume"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -1054,6 +1059,7 @@ const WORKLOAD_HINTS_NS: Hints = &[
     ("Enter", "pods"),
     ("l", "logs"),
     ("^n", "namespace"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -1089,6 +1095,7 @@ const GENERIC_DETAILS_HINTS_NS: Hints = &[
 const WORKLOAD_HINTS: Hints = &[
     ("Enter", "pods"),
     ("l", "logs"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -1107,6 +1114,7 @@ const SCALE_HINTS_NS: Hints = &[
     ("s", "scale"),
     ("R", "restart"),
     ("^n", "namespace"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -1123,6 +1131,7 @@ const SCALE_HINTS: Hints = &[
     ("l", "logs"),
     ("s", "scale"),
     ("R", "restart"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
@@ -1185,8 +1194,37 @@ const HOP_HINTS_NS: Hints = &[
     ("A", "asc/desc"),
     ("Esc", "back"),
 ];
+const INGRESS_HINTS_NS: Hints = &[
+    ("Enter", "open next"),
+    ("^n", "namespace"),
+    ("T", "tree"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("Space", "select"),
+    ("^d", "delete"),
+    ("< >", "sort column"),
+    ("A", "asc/desc"),
+    ("Esc", "back"),
+];
 const HOP_HINTS: Hints = &[
     ("Enter", "open next"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("Space", "select"),
+    ("^d", "delete"),
+    ("< >", "sort column"),
+    ("A", "asc/desc"),
+    ("Esc", "back"),
+];
+const INGRESS_HINTS: Hints = &[
+    ("Enter", "open next"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),

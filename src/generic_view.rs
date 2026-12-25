@@ -6,10 +6,11 @@ use crate::table::{Printer, Table as PrintedTable};
 use crate::{
     ARGO_HINTS, ARGO_HINTS_NS, CRONJOB_HINTS, CRONJOB_HINTS_NS, Details, GENERIC_DETAILS_HINTS,
     GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS, HOP_HINTS_NS, Hints,
-    Item, ListKind, ListView, MetricsState, NODE_DETAILS_HINTS, NODE_HINTS, PodFilter,
-    ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS, SCALE_HINTS_NS, SECRET_YAML_HINTS, SERVICE_HINTS,
-    SERVICE_HINTS_NS, WORKLOAD_HINTS, WORKLOAD_HINTS_NS, YAML_HINTS, created_secs, created_text,
-    field, labels_of, render_details, render_list, status_span, visible_items, watch,
+    INGRESS_HINTS, INGRESS_HINTS_NS, Item, ListKind, ListView, MetricsState, NODE_DETAILS_HINTS,
+    NODE_HINTS, PodFilter, ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS, SCALE_HINTS_NS,
+    SECRET_YAML_HINTS, SERVICE_HINTS, SERVICE_HINTS_NS, WORKLOAD_HINTS, WORKLOAD_HINTS_NS,
+    YAML_HINTS, created_secs, created_text, field, labels_of, render_details, render_list,
+    status_span, visible_items, watch,
     yaml_view::{Outcome, YamlView},
 };
 use crate::{
@@ -417,6 +418,36 @@ impl GenericView {
         panes::kind_of(&self.info).is_some_and(panes::scalable)
     }
 
+    /// `T`: what hangs below `key`, for the kinds that have something below them.
+    fn tree(&self, key: &str) -> Option<Action> {
+        if !self.has_tree() {
+            return None;
+        }
+        let o = crate::find_in(&self.store, key)?;
+        Some(Action::Tree(crate::tree_view::Source::Object {
+            kind: self.info.kind.clone(),
+            ns: o.namespace().unwrap_or_default(),
+            name: o.name_any(),
+        }))
+    }
+
+    fn has_tree(&self) -> bool {
+        use panes::Pane::*;
+        matches!(
+            panes::kind_of(&self.info),
+            Some(
+                Deployment
+                    | StatefulSet
+                    | DaemonSet
+                    | ReplicaSet
+                    | Job
+                    | CronJob
+                    | Service
+                    | Ingress
+            )
+        )
+    }
+
     fn is_service(&self) -> bool {
         panes::kind_of(&self.info) == Some(panes::Pane::Service)
     }
@@ -468,6 +499,8 @@ impl GenericView {
             }
         } else if pane.is_some_and(net_panes::has_routes) {
             if ns { ROUTES_HINTS_NS } else { ROUTES_HINTS }
+        } else if pane == Some(panes::Pane::Ingress) {
+            if ns { INGRESS_HINTS_NS } else { INGRESS_HINTS }
         } else if pane.is_some_and(net_panes::has_hop) {
             if ns { HOP_HINTS_NS } else { HOP_HINTS }
         } else if ns {
@@ -630,6 +663,7 @@ impl GenericView {
                 KeyCode::Char('t') if self.is_cronjob() => return Some(Action::Trigger(k)),
                 KeyCode::Char('S') if self.is_cronjob() => return Some(Action::Suspend(k)),
                 KeyCode::Char('y') => self.open_yaml(&k),
+                KeyCode::Char('T') => return self.tree(&k),
                 KeyCode::Char('i') if node => {
                     let on_node = |p: &&Arc<Pod>| {
                         p.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some(k.as_str())
@@ -743,6 +777,7 @@ impl GenericView {
             }
             KeyCode::Char('C') if node => return selected.map(Action::Drain),
             KeyCode::Char('l') => return selected.and_then(|k| self.logs(&k)),
+            KeyCode::Char('T') => return selected.and_then(|k| self.tree(&k)),
             KeyCode::Char('d') | KeyCode::Enter => self.viewing = selected,
             KeyCode::Char('y') => {
                 if let Some(k) = selected {

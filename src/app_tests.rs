@@ -12,6 +12,9 @@ const TABLE: &str = r#"{"kind": "Table", "columnDefinitions": [{"name": "Name", 
 
 const FAILED_JOB: &str = r#"{"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "nightly", "namespace": "apps"}, "status": {"conditions": [{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}]}}"#;
 
+const SERVICE: &str = r#"{"apiVersion": "v1", "kind": "Service", "metadata": {"name": "front", "namespace": "apps"}, "spec": {"selector": {"app": "web"}}}"#;
+const INGRESS: &str = r#"{"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": {"name": "edge", "namespace": "apps"}, "spec": {"defaultBackend": {"service": {"name": "gone"}}, "rules": [{"http": {"paths": [{"backend": {"service": {"name": "front"}}}]}}]}}"#;
+
 /// Namespaces, one pod, one deployment and enough discovery for `:`. Deletes never answer.
 fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)> {
     move |uri: &str| {
@@ -55,6 +58,11 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
             }
             p if p.ends_with("/widgets") => Some((200, TABLE.into())),
             "/api/v1/nodes" => Some(crate::fake::list("Node", &[])),
+            "/api/v1/namespaces/apps/services/front" => Some((200, SERVICE.into())),
+            "/apis/networking.k8s.io/v1/namespaces/apps/ingresses/edge" => {
+                Some((200, INGRESS.into()))
+            }
+            p if p.ends_with("/replicasets") => Some(crate::fake::list("ReplicaSet", &[])),
             p if p.ends_with("/statefulsets") || p.ends_with("/daemonsets") => {
                 Some(crate::fake::list("StatefulSet", &[]))
             }
@@ -609,5 +617,37 @@ fn a_label_selector_search_never_shows_everything_by_mistake() {
         h.text("-l nope");
         h.key(KeyCode::Enter);
         assert!(h.screen().contains("no match"), "{}", h.screen());
+    });
+}
+
+#[test]
+fn t_opens_the_tree_of_a_workload_and_esc_returns() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("deploy");
+        h.row("web");
+        h.key(KeyCode::Char('T'));
+        assert!(h.crumbs().ends_with("web > Tree"), "{}", h.crumbs());
+        h.key(KeyCode::Esc);
+        assert!(h.crumbs().ends_with("deployments"), "{}", h.crumbs());
+    });
+}
+
+#[test]
+fn an_ingress_tree_shows_backends_their_pods_and_what_is_missing() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let client = crate::fake::client(cluster(false));
+        let (tree, unlisted) = object_tree::build(&client, "Ingress", "apps", "edge")
+            .await
+            .unwrap();
+        assert!(unlisted.is_empty(), "{unlisted:?}");
+        let services = &tree.root.children;
+        assert_eq!(services[0].name, "front");
+        assert_eq!(services[0].children[0].name, "web-1");
+        assert_eq!(
+            (services[1].name.as_str(), services[1].status.as_str()),
+            ("gone", "Missing")
+        );
     });
 }

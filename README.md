@@ -41,6 +41,8 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   MachineDeployment to its MachineSets, MachineSet to its Machines, ClusterClass to the Clusters built from it.
 - **Jobs and CronJobs** (batch/v1): `Enter` on a CronJob lists its Jobs, on a Job its pods. `t`
   runs a CronJob now (asks first), `S` suspends or resumes it.
+- **Resource tree** (`T`) of a Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, Service
+  or Ingress: what it owns or selects, down to the pods, refreshed every 5 seconds.
 - **Nodes** with gauges for CPU, memory and pod count, roles, version, IP and OS image.
   `Enter` shows the pods running on that node.
 - **Problems** (`:issues`): pods, Deployments, StatefulSets, DaemonSets, Jobs and nodes that look
