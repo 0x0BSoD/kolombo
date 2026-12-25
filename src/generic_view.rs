@@ -4,10 +4,11 @@
 use crate::resources::ResourceInfo;
 use crate::table::{Printer, Table as PrintedTable};
 use crate::{
-    ARGO_HINTS, ARGO_HINTS_NS, CRONJOB_HINTS, CRONJOB_HINTS_NS, Details, GENERIC_DETAILS_HINTS,
-    GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS, HOP_HINTS_NS, Hints,
-    Item, ListKind, ListView, MetricsState, NODE_DETAILS_HINTS, NODE_HINTS, PodFilter,
-    ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS, SCALE_HINTS_NS, SECRET_YAML_HINTS, SERVICE_HINTS,
+    ARGO_HINTS, ARGO_HINTS_NS, CRONJOB_HINTS, CRONJOB_HINTS_NS, Details, FLUX_HINTS, FLUX_HINTS_NS,
+    GENERIC_DETAILS_HINTS, GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS,
+    HOP_HINTS_NS, Hints, INGRESS_HINTS, INGRESS_HINTS_NS, Item, ListKind, ListView, MetricsState,
+    NODE_DETAILS_HINTS, NODE_HINTS, PodFilter, ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS,
+    SCALE_HINTS_NS, SCALE_ONLY_HINTS, SCALE_ONLY_HINTS_NS, SECRET_YAML_HINTS, SERVICE_HINTS,
     SERVICE_HINTS_NS, WORKLOAD_HINTS, WORKLOAD_HINTS_NS, YAML_HINTS, created_secs, created_text,
     field, labels_of, render_details, render_list, status_span, visible_items, watch,
     yaml_view::{Outcome, YamlView},
@@ -51,7 +52,18 @@ pub enum Action {
         labels: String,
         title: String,
     }, // `l` on a workload or service: merged logs of its pods
-    Tree(crate::tree_view::Source), // Enter on an Argo CD Application: its resource tree
+    Save {
+        name: String,
+        text: String,
+        decoded: bool,
+    }, // `Ctrl+s` in the YAML pane
+    Plugins {
+        kind: String,
+        namespace: String,
+        name: String,
+    }, // `!`
+    History(crate::history::Workload), // `H`: revisions of a workload
+    Tree(crate::tree_view::Source),    // Enter on an Argo CD Application: its resource tree
     Open {
         targets: Vec<net_panes::Target>,
         path: Vec<String>,
@@ -65,11 +77,12 @@ pub enum Action {
     Delete(Vec<String>), // list keys
     PortForward(String), // list key of a Service: opens the ports popup
     Edit(String),
-    Scale(String),        // list key: ask for a replica count
-    Restart(String),      // list key: ask to roll the pods
-    Argo(String, ArgoOp), // list key: refresh, sync or pause an Argo CD Application
-    Trigger(String),      // list key: ask to run a CronJob now
-    Suspend(String),      // list key: suspend or resume a CronJob
+    Scale(String),                 // list key: ask for a replica count
+    Restart(String),               // list key: ask to roll the pods
+    Argo(String, ArgoOp),          // list key: refresh, sync or pause an Argo CD Application
+    Flux(String, crate::flux::Op), // list key: reconcile, suspend or resume
+    Trigger(String),               // list key: ask to run a CronJob now
+    Suspend(String),               // list key: suspend or resume a CronJob
     Images {
         title: String,
         rows: Vec<(String, usize)>,
@@ -90,6 +103,13 @@ pub enum ArgoOp {
 pub struct Filter {
     pub crumbs: Vec<String>, // the path that led here
     pub keep: net_panes::Keep,
+}
+
+fn flux_op(c: char) -> crate::flux::Op {
+    match c {
+        'r' => crate::flux::Op::Reconcile,
+        _ => crate::flux::Op::ToggleSuspend,
+    }
 }
 
 fn argo_op(c: char) -> ArgoOp {
@@ -189,6 +209,7 @@ fn dyn_item(
         labels: labels_of(&o.metadata, false),
         pod: None,
         extra: workload.map(|w| panes::cells(w, o)),
+        selectable: Default::default(),
         node: nodes.map(|counts| nodes::cols(o, counts.get(&o.name_any()).copied().unwrap_or(0))),
     }
 }
@@ -349,6 +370,7 @@ impl GenericView {
             .or_else(|| nodes::is_nodes(&self.info).then(HashMap::new));
         let keep = |o: &&Arc<DynamicObject>| self.filter.as_ref().is_none_or(|f| (f.keep)(o));
         let table = self.table();
+        let select = crate::selector::is_selector(&self.list.query);
         self.store
             .state()
             .iter()
@@ -361,6 +383,9 @@ impl GenericView {
                     if t.has_status {
                         item.status = status; // shown, sorted and searched as ours would be
                     }
+                }
+                if select {
+                    item.selectable = o.labels().clone();
                 }
                 Item {
                     forwarded: self.forwarded.contains(&item.name),
@@ -381,7 +406,7 @@ impl GenericView {
     }
 
     /// Where this list sits: the path that led here, or its namespace, then the type.
-    fn base_crumbs(&self) -> Vec<String> {
+    pub(crate) fn base_crumbs(&self) -> Vec<String> {
         let mut c = match &self.filter {
             Some(f) => f.crumbs.clone(),
             None => self.scope.iter().cloned().collect(),
@@ -412,12 +437,67 @@ impl GenericView {
         panes::kind_of(&self.info).is_some_and(panes::scalable)
     }
 
+    /// `H`: the revisions of `key`, for the kinds that keep them.
+    fn history(&self, key: &str) -> Option<Action> {
+        let kind = crate::history::Kind::of(&self.info.kind).filter(|_| self.restartable())?;
+        let o = crate::find_in(&self.store, key)?;
+        Some(Action::History(crate::history::Workload {
+            kind,
+            namespace: o.namespace().unwrap_or_default(),
+            name: o.name_any(),
+        }))
+    }
+
+    fn plugins(&self, key: &str) -> Option<Action> {
+        let o = crate::find_in(&self.store, key)?;
+        Some(Action::Plugins {
+            kind: self.info.name.clone(),
+            namespace: o.namespace().unwrap_or_default(),
+            name: o.name_any(),
+        })
+    }
+
+    /// `T`: what hangs below `key`, for the kinds that have something below them.
+    fn tree(&self, key: &str) -> Option<Action> {
+        if !self.has_tree() {
+            return None;
+        }
+        let o = crate::find_in(&self.store, key)?;
+        Some(Action::Tree(crate::tree_view::Source::Object {
+            kind: self.info.kind.clone(),
+            ns: o.namespace().unwrap_or_default(),
+            name: o.name_any(),
+        }))
+    }
+
+    fn has_tree(&self) -> bool {
+        use panes::Pane::*;
+        matches!(
+            panes::kind_of(&self.info),
+            Some(
+                ReplicationController
+                    | Deployment
+                    | StatefulSet
+                    | DaemonSet
+                    | ReplicaSet
+                    | Job
+                    | CronJob
+                    | Service
+                    | Ingress
+            )
+        )
+    }
+
     fn is_service(&self) -> bool {
         panes::kind_of(&self.info) == Some(panes::Pane::Service)
     }
 
     fn is_argo_app(&self) -> bool {
         panes::kind_of(&self.info).is_some_and(panes::argo_app)
+    }
+
+    fn is_flux(&self) -> bool {
+        crate::flux::serves(&self.info.group)
     }
 
     fn restartable(&self) -> bool {
@@ -449,6 +529,14 @@ impl GenericView {
             NODE_HINTS
         } else if self.is_argo_app() {
             if ns { ARGO_HINTS_NS } else { ARGO_HINTS }
+        } else if self.is_flux() {
+            if ns { FLUX_HINTS_NS } else { FLUX_HINTS }
+        } else if self.scalable() && !self.restartable() {
+            if ns {
+                SCALE_ONLY_HINTS_NS
+            } else {
+                SCALE_ONLY_HINTS
+            }
         } else if self.scalable() || self.restartable() {
             if ns { SCALE_HINTS_NS } else { SCALE_HINTS }
         } else if self.is_cronjob() {
@@ -463,6 +551,8 @@ impl GenericView {
             }
         } else if pane.is_some_and(net_panes::has_routes) {
             if ns { ROUTES_HINTS_NS } else { ROUTES_HINTS }
+        } else if pane == Some(panes::Pane::Ingress) {
+            if ns { INGRESS_HINTS_NS } else { INGRESS_HINTS }
         } else if pane.is_some_and(net_panes::has_hop) {
             if ns { HOP_HINTS_NS } else { HOP_HINTS }
         } else if ns {
@@ -595,6 +685,17 @@ impl GenericView {
             match y.handle_key(key) {
                 Some(Outcome::Close) => self.yaml = None,
                 Some(Outcome::Copy(t)) => return Some(Action::Copy(t)),
+                Some(Outcome::Save {
+                    name,
+                    text,
+                    decoded,
+                }) => {
+                    return Some(Action::Save {
+                        name,
+                        text,
+                        decoded,
+                    });
+                }
                 None => {}
             }
             return None;
@@ -622,9 +723,15 @@ impl GenericView {
                 KeyCode::Char(c @ ('r' | 'H' | 'S' | 'p')) if self.is_argo_app() => {
                     return Some(Action::Argo(k, argo_op(c)));
                 }
+                KeyCode::Char(c @ ('r' | 'S')) if self.is_flux() => {
+                    return Some(Action::Flux(k, flux_op(c)));
+                }
                 KeyCode::Char('t') if self.is_cronjob() => return Some(Action::Trigger(k)),
                 KeyCode::Char('S') if self.is_cronjob() => return Some(Action::Suspend(k)),
                 KeyCode::Char('y') => self.open_yaml(&k),
+                KeyCode::Char('!') => return self.plugins(&k),
+                KeyCode::Char('T') => return self.tree(&k),
+                KeyCode::Char('H') if self.restartable() => return self.history(&k),
                 KeyCode::Char('i') if node => {
                     let on_node = |p: &&Arc<Pod>| {
                         p.spec.as_ref().and_then(|s| s.node_name.as_deref()) == Some(k.as_str())
@@ -738,6 +845,11 @@ impl GenericView {
             }
             KeyCode::Char('C') if node => return selected.map(Action::Drain),
             KeyCode::Char('l') => return selected.and_then(|k| self.logs(&k)),
+            KeyCode::Char('T') => return selected.and_then(|k| self.tree(&k)),
+            KeyCode::Char('!') => return selected.and_then(|k| self.plugins(&k)),
+            KeyCode::Char('H') if self.restartable() => {
+                return selected.and_then(|k| self.history(&k));
+            }
             KeyCode::Char('d') | KeyCode::Enter => self.viewing = selected,
             KeyCode::Char('y') => {
                 if let Some(k) = selected {
@@ -749,6 +861,9 @@ impl GenericView {
             KeyCode::Char('R') if self.restartable() => return selected.map(Action::Restart),
             KeyCode::Char(c @ ('r' | 'H' | 'S' | 'p')) if self.is_argo_app() => {
                 return selected.map(|k| Action::Argo(k, argo_op(c)));
+            }
+            KeyCode::Char(c @ ('r' | 'S')) if self.is_flux() => {
+                return selected.map(|k| Action::Flux(k, flux_op(c)));
             }
             KeyCode::Char('t') if self.is_cronjob() => return selected.map(Action::Trigger),
             KeyCode::Char('S') if self.is_cronjob() => return selected.map(Action::Suspend),

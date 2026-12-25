@@ -4,13 +4,23 @@ use super::*;
 use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyEvent};
 
 const POD: &str = r#"{"metadata": {"name": "web-1", "namespace": "apps", "labels": {"app": "web"}}, "spec": {"containers": [{"name": "c"}]}, "status": {"phase": "Running"}}"#;
-const DEPLOYMENT: &str = r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "apps"}, "spec": {"selector": {"matchLabels": {"app": "web"}}}, "status": {"conditions": [{"type": "Available", "status": "False", "reason": "MinimumReplicasUnavailable", "message": "not enough replicas"}]}}"#;
+const DEPLOYMENT: &str = r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "apps", "uid": "dep"}, "spec": {"template": {"spec": {"containers": [{"name": "c", "image": "web:2"}]}}, "selector": {"matchLabels": {"app": "web"}}}, "status": {"conditions": [{"type": "Available", "status": "False", "reason": "MinimumReplicasUnavailable", "message": "not enough replicas"}]}}"#;
 const EVENT: &str = r#"{"metadata": {"name": "web.1", "namespace": "apps"}, "involvedObject": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}, "type": "Warning", "reason": "FailedCreate", "message": "quota exceeded"}"#;
 
 const WIDGET: &str = r#"{"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {"name": "gear", "namespace": "apps"}}"#;
 const TABLE: &str = r#"{"kind": "Table", "columnDefinitions": [{"name": "Name", "priority": 0}, {"name": "Teeth", "priority": 0}], "rows": [{"cells": ["gear", "seventeen"], "object": {"metadata": {"name": "gear", "namespace": "apps"}}}]}"#;
 
 const FAILED_JOB: &str = r#"{"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "nightly", "namespace": "apps"}, "status": {"conditions": [{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}]}}"#;
+
+const SERVICE: &str = r#"{"apiVersion": "v1", "kind": "Service", "metadata": {"name": "front", "namespace": "apps"}, "spec": {"selector": {"app": "web"}}}"#;
+const INGRESS: &str = r#"{"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": {"name": "edge", "namespace": "apps"}, "spec": {"defaultBackend": {"service": {"name": "gone"}}, "rules": [{"http": {"paths": [{"backend": {"service": {"name": "front"}}}]}}]}}"#;
+
+const OLD_SET: &str = r#"{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "web-1", "namespace": "apps", "annotations": {"deployment.kubernetes.io/revision": "1"}, "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web", "uid": "dep"}]}, "spec": {"selector": {}, "template": {"spec": {"containers": [{"name": "c", "image": "web:1"}]}}}}"#;
+const NEW_SET: &str = r#"{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "web-2", "namespace": "apps", "annotations": {"deployment.kubernetes.io/revision": "2"}, "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web", "uid": "dep"}]}, "spec": {"selector": {}, "template": {}}}"#;
+
+const CONFIG: &str = r#"{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "settings", "namespace": "apps"}, "data": {"level": "info"}}"#;
+
+const KUSTOMIZATION: &str = r#"{"apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": "Kustomization", "metadata": {"name": "infra", "namespace": "apps"}, "spec": {"suspend": false}}"#;
 
 /// Namespaces, one pod, one deployment and enough discovery for `:`. Deletes never answer.
 fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)> {
@@ -35,16 +45,25 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
                 "v1",
                 &[
                     resource("pods", "Pod", "po"),
+                    resource("configmaps", "ConfigMap", "cm"),
                     resource("namespaces", "Namespace", "ns"),
                 ]
                 .join(","),
             ),
             "/apis" => Some((
                 200,
-                r#"{"kind": "APIGroupList", "groups": [{"name": "apps", "versions": [{"groupVersion": "apps/v1", "version": "v1"}]}, {"name": "batch", "versions": [{"groupVersion": "batch/v1", "version": "v1"}]}, {"name": "example.com", "versions": [{"groupVersion": "example.com/v1", "version": "v1"}]}]}"#.into(),
+                r#"{"kind": "APIGroupList", "groups": [{"name": "apps", "versions": [{"groupVersion": "apps/v1", "version": "v1"}]}, {"name": "batch", "versions": [{"groupVersion": "batch/v1", "version": "v1"}]}, {"name": "kustomize.toolkit.fluxcd.io", "versions": [{"groupVersion": "kustomize.toolkit.fluxcd.io/v1", "version": "v1"}]}, {"name": "example.com", "versions": [{"groupVersion": "example.com/v1", "version": "v1"}]}]}"#.into(),
             )),
             "/apis/apps/v1" => resources("apps/v1", &resource("deployments", "Deployment", "deploy")),
             "/apis/batch/v1" => resources("batch/v1", &resource("jobs", "Job", "jobs")),
+            "/apis/kustomize.toolkit.fluxcd.io/v1" => resources(
+                "kustomize.toolkit.fluxcd.io/v1",
+                &resource("kustomizations", "Kustomization", "ks"),
+            ),
+            p if p.ends_with("/kustomizations") && uri.contains("limit=") => {
+                Some(crate::fake::list("Kustomization", &[KUSTOMIZATION]))
+            }
+            p if p.ends_with("/kustomizations/infra") => Some((200, KUSTOMIZATION.into())),
             "/apis/example.com/v1" => resources(
                 "example.com/v1",
                 &resource("widgets", "Widget", "wg"),
@@ -55,10 +74,31 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
             }
             p if p.ends_with("/widgets") => Some((200, TABLE.into())),
             "/api/v1/nodes" => Some(crate::fake::list("Node", &[])),
+            "/api/v1/namespaces/apps/services/front" => Some((200, SERVICE.into())),
+            "/apis/networking.k8s.io/v1/namespaces/apps/ingresses/edge" => {
+                Some((200, INGRESS.into()))
+            }
+            p if p.ends_with("/replicasets") => {
+                Some(crate::fake::list("ReplicaSet", &[OLD_SET, NEW_SET]))
+            }
+            p if p.ends_with("/replicasets/web-1") => Some((200, OLD_SET.into())),
+            p if p.ends_with("/deployments/web") => Some((200, DEPLOYMENT.into())),
             p if p.ends_with("/statefulsets") || p.ends_with("/daemonsets") => {
                 Some(crate::fake::list("StatefulSet", &[]))
             }
             p if p.ends_with("/jobs") => Some(crate::fake::list("Job", &[FAILED_JOB])),
+            "/api/v1/namespaces/apps/configmaps/settings" => Some((200, CONFIG.into())),
+            // owned by another manager until forced
+            "/api/v1/namespaces/apps/configmaps/owned" if uri.contains("force=true") => {
+                Some((200, CONFIG.replace("settings", "owned")))
+            }
+            "/api/v1/namespaces/apps/configmaps/owned" if uri.contains('?') => Some(
+                crate::fake::status(409, "Apply failed with 2 conflicts:\\n- .data.first\\n- .data.second"),
+            ),
+            // does not exist: a GET (no query) finds nothing, a PATCH creates it
+            "/api/v1/namespaces/apps/configmaps/fresh" if uri.contains('?') => {
+                Some((200, CONFIG.replace("settings", "fresh")))
+            }
             "/api/v1/namespaces" => Some(crate::fake::list(
                 "Namespace",
                 &[r#"{"metadata": {"name": "apps"}, "status": {"phase": "Active"}}"#],
@@ -89,7 +129,11 @@ struct Harness<'a> {
     app: App<'a>,
     term: Terminal<TestBackend>,
     snap: Snapshot,
+    sent: Sent,
 }
+
+/// Every request that was not a read: method, URI and body.
+type Sent = Arc<Mutex<Vec<(String, String, String)>>>;
 
 impl Harness<'_> {
     fn frame(&mut self) {
@@ -160,7 +204,15 @@ fn with_app(forbid_deployments: bool, test: impl FnOnce(&mut Harness)) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _enter = runtime.enter();
     let rt = runtime.handle().clone();
-    let client = crate::fake::client(cluster(forbid_deployments));
+    let sent: Sent = Arc::default();
+    let (seen, mut answer) = (sent.clone(), cluster(forbid_deployments));
+    let client = crate::fake::recording(move |method, uri, body| {
+        if method != "GET" {
+            let request = (method.to_string(), uri.to_string(), body.to_string());
+            seen.lock().unwrap().push(request);
+        }
+        answer(uri)
+    });
     let api: Api<Namespace> = Api::all(client.clone());
     let (store, writer) = reflector::store();
     let mut ns_watch = watch::spawn(&rt, api.clone(), watcher::Config::default(), writer);
@@ -188,11 +240,21 @@ fn with_app(forbid_deployments: bool, test: impl FnOnce(&mut Harness)) {
         String::new(),
         &catalog,
     );
+    let mut app = app;
+    static HARNESSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let number = HARNESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let saved = std::env::temp_dir().join(format!("kolombo-app-{}-{number}", std::process::id()));
+    app.save_dir = Some(saved);
+    app.config = Default::default(); // not the one of whoever runs the tests
     let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
     term.clear().unwrap();
-    let mut app = app;
     let snap = app.tick();
-    let mut harness = Harness { app, term, snap };
+    let mut harness = Harness {
+        app,
+        term,
+        snap,
+        sent,
+    };
     harness.frame();
     test(&mut harness);
 }
@@ -582,4 +644,348 @@ fn a_command_from_issues_keeps_their_namespace() {
             Some("apps")
         );
     });
+}
+
+#[test]
+fn a_label_selector_search_never_shows_everything_by_mistake() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        for (query, rows) in [
+            ("-l app=web", 1),
+            ("-l app!=web", 0),
+            ("-l app in (", 0),
+            ("-l !app", 0),
+        ] {
+            h.key(KeyCode::Char('/'));
+            h.text(query);
+            h.key(KeyCode::Enter);
+            assert_eq!(h.snap.order.len(), rows, "{query}");
+            assert_eq!(h.snap.items.len(), 1, "{query}: the total keeps every row");
+            h.key(KeyCode::Esc);
+        }
+        h.open("deploy");
+        h.row("web");
+        h.key(KeyCode::Char('/'));
+        h.text("-l nope");
+        h.key(KeyCode::Enter);
+        assert!(h.screen().contains("no match"), "{}", h.screen());
+    });
+}
+
+#[test]
+fn t_opens_the_tree_of_a_workload_and_esc_returns() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("deploy");
+        h.row("web");
+        h.key(KeyCode::Char('T'));
+        assert!(h.crumbs().ends_with("web > Tree"), "{}", h.crumbs());
+        h.key(KeyCode::Esc);
+        assert!(h.crumbs().ends_with("deployments"), "{}", h.crumbs());
+    });
+}
+
+#[test]
+fn an_ingress_tree_shows_backends_their_pods_and_what_is_missing() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let client = crate::fake::client(cluster(false));
+        let (tree, unlisted) = object_tree::build(&client, "Ingress", "apps", "edge")
+            .await
+            .unwrap();
+        assert!(unlisted.is_empty(), "{unlisted:?}");
+        let services = &tree.root.children;
+        assert_eq!(services[0].name, "front");
+        assert_eq!(services[0].children[0].name, "web-1");
+        assert_eq!(
+            (services[1].name.as_str(), services[1].status.as_str()),
+            ("gone", "Missing")
+        );
+    });
+}
+
+#[test]
+fn h_opens_the_history_of_a_deployment() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("deploy");
+        h.row("web");
+        h.key(KeyCode::Char('H'));
+        assert!(h.crumbs().ends_with("web > History"), "{}", h.crumbs());
+        h.key(KeyCode::Enter); // nothing loaded: nothing to confirm
+        assert!(h.app.modal.is_none());
+        h.key(KeyCode::Esc);
+        assert!(h.crumbs().ends_with("deployments"), "{}", h.crumbs());
+    });
+}
+
+#[test]
+fn rolling_back_asks_and_then_replaces_the_deployment() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("deploy");
+        h.row("web");
+        h.key(KeyCode::Char('d'));
+        h.key(KeyCode::Char('H'));
+        assert!(
+            h.crumbs().ends_with("deployments > web > History"),
+            "{}",
+            h.crumbs()
+        );
+        for _ in 0..300 {
+            h.frame();
+            if h.screen().contains("web:1") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.key(KeyCode::Char('j'));
+        h.key(KeyCode::Enter);
+        assert!(
+            h.screen().contains("apps/web back to revision 1"),
+            "{}",
+            h.screen()
+        );
+        assert!(
+            h.sent.lock().unwrap().is_empty(),
+            "nothing before the answer"
+        );
+        h.key(KeyCode::Char('y'));
+        for _ in 0..300 {
+            if !h.sent.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = h.sent.lock().unwrap();
+        let (method, _, body) = &sent[0];
+        assert_eq!(method, "PUT");
+        assert!(body.contains("web:1"), "{body}");
+    });
+}
+
+#[test]
+fn ctrl_s_saves_yaml_and_logs_but_not_while_searching() {
+    with_app(false, |h| {
+        let dir = h.app.save_dir.clone().unwrap();
+        let files = || std::fs::read_dir(&dir).map_or(0, |d| d.count());
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Char('y'));
+        assert!(h.ctrl('s').is_none());
+        assert!(h.snap.status.starts_with("saved to "), "{}", h.snap.status);
+        h.key(KeyCode::Esc);
+        h.key(KeyCode::Char('l'));
+        h.key(KeyCode::Char('/'));
+        h.ctrl('s');
+        assert_eq!(files(), 1, "typing a search");
+        h.key(KeyCode::Esc);
+        h.ctrl('s');
+        assert_eq!(files(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}
+
+#[test]
+fn a_debug_container_is_asked_for_and_refused_in_read_only_mode() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        set_readonly(true);
+        h.key(KeyCode::Char('D'));
+        assert!(h.app.modal.is_none());
+        assert!(h.snap.status.contains("read-only"), "{}", h.snap.status);
+        set_readonly(false);
+        h.key(KeyCode::Char('D'));
+        assert!(
+            h.screen().contains("until the pod is deleted"),
+            "{}",
+            h.screen()
+        );
+        h.text("-dbg");
+        let flow = h.press(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            flow,
+            Some(Flow::Debug { container, image, .. }) if container == "c" && image == "busybox-dbg"
+        ));
+    });
+}
+
+#[test]
+fn apply_previews_as_a_dry_run_and_sends_the_change_only_after_yes() {
+    let file = std::env::temp_dir().join(format!("kolombo-apply-{}.yaml", std::process::id()));
+    std::fs::write(
+        &file,
+        "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: settings, namespace: apps}\ndata: {level: debug}\n",
+    )
+    .unwrap();
+    with_app(false, |h| {
+        h.row("apps");
+        set_readonly(true);
+        h.open("apply");
+        assert!(h.app.modal.is_none());
+        set_readonly(false);
+        h.open("apply");
+        h.text(file.to_str().unwrap());
+        h.key(KeyCode::Enter);
+        for _ in 0..300 {
+            h.frame();
+            if h.screen().contains("Enter applies") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // the fake answers the dry run with the live object: nothing changes, nothing to confirm
+        assert!(
+            h.screen().contains("ConfigMap apps/settings"),
+            "{}",
+            h.screen()
+        );
+        let writes = |h: &Harness| {
+            let sent = h.sent.lock().unwrap();
+            sent.iter().filter(|r| !r.1.contains("dryRun")).count()
+        };
+        assert!(
+            !h.sent.lock().unwrap().is_empty(),
+            "a dry run was asked for"
+        );
+        assert_eq!(writes(h), 0);
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Namespaces");
+    });
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn apply_creates_only_after_the_answer() {
+    let file = std::env::temp_dir().join(format!("kolombo-new-{}.yaml", std::process::id()));
+    let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: fresh, namespace: apps}\n";
+    std::fs::write(&file, yaml).unwrap();
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("apply");
+        h.text(file.to_str().unwrap());
+        h.key(KeyCode::Enter);
+        let wait = |h: &mut Harness, text: &str| {
+            for _ in 0..300 {
+                h.frame();
+                if h.screen().contains(text) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no {text}: {}", h.screen());
+        };
+        wait(h, "would be created");
+        // changing the file now must not change what is applied
+        std::fs::write(
+            &file,
+            "apiVersion: v1\nkind: Namespace\nmetadata: {name: other}\n",
+        )
+        .unwrap();
+        h.key(KeyCode::Enter);
+        assert!(h.screen().contains("Apply 1 object(s)"), "{}", h.screen());
+        h.key(KeyCode::Char('y'));
+        wait(h, "apps/fresh: applied");
+        let sent = h.sent.lock().unwrap();
+        let real: Vec<_> = sent.iter().filter(|r| !r.1.contains("dryRun")).collect();
+        assert_eq!(real.len(), 1, "{sent:?}");
+        assert!(real[0].2.contains("fresh"), "{}", real[0].2);
+    });
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn a_plugin_gets_the_object_and_read_only_mode_runs_none() {
+    with_app(false, |h| {
+        h.app.config = serde_yaml_ng::from_str(
+            "aliases: {zz: configmaps}\nplugins: [{name: who, scopes: [pods], command: echo, args: ['{namespace}/{name}']}]",
+        )
+        .unwrap();
+        h.row("apps");
+        h.key(KeyCode::Char('!'));
+        assert!(h.app.modal.is_none(), "no plugin for namespaces");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        set_readonly(true);
+        h.key(KeyCode::Char('!'));
+        assert!(h.app.modal.is_none());
+        set_readonly(false);
+        h.key(KeyCode::Char('!'));
+        let flow = h.press(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(flow, Some(Flow::Plugin(argv)) if argv == ["echo", "apps/web-1"]));
+        h.open("zz");
+        let crumbs = h.crumbs().to_lowercase();
+        assert!(crumbs.contains("configmap"), "{crumbs}");
+    });
+}
+
+#[test]
+fn flux_objects_are_reconciled_and_suspended_unless_read_only() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("kustomizations");
+        h.row("infra");
+        let wait = |h: &mut Harness, n: usize| {
+            for _ in 0..300 {
+                h.frame();
+                if h.sent.lock().unwrap().len() >= n {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("only {:?}", h.sent.lock().unwrap());
+        };
+        set_readonly(true);
+        h.key(KeyCode::Char('S'));
+        assert!(h.sent.lock().unwrap().is_empty());
+        set_readonly(false);
+        h.key(KeyCode::Char('S'));
+        wait(h, 1);
+        h.key(KeyCode::Char('r'));
+        wait(h, 2);
+        let sent = h.sent.lock().unwrap();
+        assert!(sent[0].2.contains(r#""suspend":true"#), "{}", sent[0].2);
+        assert!(
+            sent[1].2.contains("reconcile.fluxcd.io/requestedAt"),
+            "{}",
+            sent[1].2
+        );
+    });
+}
+
+#[test]
+fn a_conflict_shows_every_field_and_force_is_previewed_first() {
+    let file = std::env::temp_dir().join(format!("kolombo-conflict-{}.yaml", std::process::id()));
+    let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: owned, namespace: apps}\n";
+    std::fs::write(&file, yaml).unwrap();
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("apply");
+        h.text(file.to_str().unwrap());
+        h.key(KeyCode::Enter);
+        let wait = |h: &mut Harness, text: &str| {
+            for _ in 0..300 {
+                h.frame();
+                if h.screen().contains(text) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no {text}: {}", h.screen());
+        };
+        wait(h, "F takes the conflicting fields over");
+        assert!(h.screen().contains(".data.first"), "{}", h.screen());
+        assert!(h.screen().contains(".data.second"), "{}", h.screen());
+        h.key(KeyCode::Char('F'));
+        wait(h, "would be created");
+        let sent = h.sent.lock().unwrap();
+        assert!(sent.iter().all(|r| r.1.contains("dryRun")), "{sent:?}");
+        assert!(sent.last().unwrap().1.contains("force=true"), "{sent:?}");
+    });
+    std::fs::remove_file(file).unwrap();
 }

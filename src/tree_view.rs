@@ -48,6 +48,12 @@ pub enum Source {
         revision: u32,
         manifest: String,
     },
+    /// A workload, Service or Ingress and what hangs below it.
+    Object {
+        kind: String,
+        ns: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -128,7 +134,7 @@ impl World {
     }
 }
 
-fn node(kind: &str, name: &str, ns: &str, status: &str, note: String) -> Node {
+pub(crate) fn node(kind: &str, name: &str, ns: &str, status: &str, note: String) -> Node {
     Node {
         kind: kind.into(),
         name: name.into(),
@@ -140,7 +146,7 @@ fn node(kind: &str, name: &str, ns: &str, status: &str, note: String) -> Node {
     }
 }
 
-fn pod_node(p: &Pod) -> Node {
+pub(crate) fn pod_node(p: &Pod) -> Node {
     let (r, t) = pod_ready(p);
     node(
         "Pod",
@@ -151,7 +157,7 @@ fn pod_node(p: &Pod) -> Node {
     )
 }
 
-fn rs_node(r: &ReplicaSet) -> Node {
+pub(crate) fn rs_node(r: &ReplicaSet) -> Node {
     let want = r.spec.replicas.unwrap_or(1);
     let ready = r
         .status
@@ -211,11 +217,11 @@ type Owner = (String, String, String); // namespace, kind, name
 
 /// Who owns what, by the owner's (namespace, kind, name): ownerReferences carry kind and name, so the
 /// owner itself need not be fetched.
-struct Index {
+pub(crate) struct Index {
     owned: HashMap<Owner, Vec<Node>>,
 }
 
-fn index(w: &World) -> Index {
+pub(crate) fn index(w: &World) -> Index {
     let mut owned: HashMap<Owner, Vec<Node>> = HashMap::new();
     let mut add = |ns: String,
                    owners: &[k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference],
@@ -252,7 +258,7 @@ fn index(w: &World) -> Index {
 }
 
 /// Attach what each node owns, all the way down.
-fn grow(n: &mut Node, idx: &Index) {
+pub(crate) fn grow(n: &mut Node, idx: &Index) {
     let mut kids = idx
         .owned
         .get(&(n.ns.clone(), n.kind.clone(), n.name.clone()))
@@ -268,7 +274,7 @@ fn grow(n: &mut Node, idx: &Index) {
 }
 
 /// Live state of a workload named in a Helm manifest; "Missing" when it is not in the cluster.
-fn live(w: &World, kind: &str, ns: &str, name: &str) -> Option<(String, String)> {
+pub(crate) fn live(w: &World, kind: &str, ns: &str, name: &str) -> Option<(String, String)> {
     let counts = |want: i32, ready: i32| {
         let status = if ready >= want {
             "Healthy"
@@ -518,6 +524,9 @@ async fn build(client: &Client, src: &Source) -> Result<Tree, String> {
             let world = World::load(client, &argo_namespaces(&app)).await;
             (argo_tree(&app, &world), world.unlisted)
         }
+        Source::Object { kind, ns, name } => {
+            crate::object_tree::build(client, kind, ns, name).await?
+        }
         Source::Helm { ns, manifest, .. } => {
             let world = World::load(client, &helm_namespaces(ns, manifest)).await;
             (helm_tree(src, &world), world.unlisted)
@@ -616,7 +625,9 @@ fn flatten(tree: &Tree, folded: &HashSet<String>) -> Vec<Line_> {
 impl TreeView {
     pub fn open(rt: &tokio::runtime::Handle, client: &Client, src: Source) -> Self {
         let title = match &src {
-            Source::Argo { name, .. } | Source::Helm { name, .. } => name.clone(),
+            Source::Argo { name, .. } | Source::Helm { name, .. } | Source::Object { name, .. } => {
+                name.clone()
+            }
         };
         let shared = Arc::new(Mutex::new(None));
         let (out, client) = (shared.clone(), client.clone());

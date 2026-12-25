@@ -7,7 +7,7 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
 
 > **Status:** early and under active development. It has only been developed step by step as a
 > learning project; expect rough edges. Several actions change the cluster (edit, delete, cordon,
-> drain), so try it on a test cluster first.
+> drain, apply, rollback and more), so try it on a test cluster first.
 
 ## Features
 
@@ -41,6 +41,10 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   MachineDeployment to its MachineSets, MachineSet to its Machines, ClusterClass to the Clusters built from it.
 - **Jobs and CronJobs** (batch/v1): `Enter` on a CronJob lists its Jobs, on a Job its pods. `t`
   runs a CronJob now (asks first), `S` suspends or resumes it.
+- **Resource tree** (`T`) of a Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, Service
+  or Ingress: what it owns or selects, down to the pods, refreshed every 5 seconds.
+- **Rollout history** (`H`) of a Deployment, StatefulSet or DaemonSet: revisions with their images and
+  change cause. `Enter` on an older one rolls back to it (asks first), like `kubectl rollout undo`.
 - **Nodes** with gauges for CPU, memory and pod count, roles, version, IP and OS image.
   `Enter` shows the pods running on that node.
 - **Problems** (`:issues`): pods, Deployments, StatefulSets, DaemonSets, Jobs and nodes that look
@@ -58,19 +62,45 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   start later (a rollout) join automatically. `p` shows the previous (crashed) instance, `/` searches.
 - **Shell** (`Ctrl+s` on a pod or container): `bash`, or `sh` when the container has no `bash`. Runs
   `kubectl exec`; exit the shell to come back.
+- **Debug container** (`D` on a pod or container), for images with no shell: runs `kubectl debug` with
+  the image you name (default `busybox`), sharing the chosen container's processes. An ephemeral
+  container cannot be removed again until the pod is deleted.
 - **YAML pane** with highlighting, folding, vim keys, visual selection and copy. On a Secret, `x` decodes
   `data`; copying then puts the plain value on the clipboard.
+- **Helm history** (`H` in `:helm`): the revisions Helm keeps; Enter on an older one rolls back with
+  `helm rollback` (needs `helm` in `PATH`).
+- **Flux**: in the list of any `*.toolkit.fluxcd.io` type, `r` asks for a reconcile now and `S` suspends or
+  resumes. `:hr` also names Kolombo's own Helm view; the Flux HelmRelease is the next row in the picker.
+- **Your own aliases and commands**, in `~/.config/kolombo/config.yaml`. An alias is another name to type
+  after `:` or on the command line. `!` on a highlighted namespace, pod or listed object offers the
+  commands configured for that kind; the terminal is theirs until you press Enter. `{context}`,
+  `{namespace}`, `{name}` and `{kind}` are filled in, each argument stays one argument (no shell), and
+  nothing is run under `--readonly`.
+
+  ```yaml
+  aliases:
+    dp: deployments
+  plugins:
+    - name: stern logs
+      scopes: [pods]        # plural resource names, or "*"
+      command: stern
+      args: ["--context", "{context}", "-n", "{namespace}", "{name}"]
+  ```
+- **Apply a YAML file** (`:apply`, then the path): first a server-side dry run with a diff per object,
+  then, after a yes, the apply itself with the text that was previewed. Fields owned by others are
+  reported as conflicts; `F` takes them over. Secret values are hidden in the diff. A document without
+  a namespace goes to the namespace of the open list, else the one of the kubeconfig context.
 - **Edit in `$EDITOR`**, delete with confirmation, create namespaces. If an edit cannot be saved (bad YAML,
   a conflict, a rejected field), the file is kept and the message says where it is.
 - **Cordon, uncordon and drain** (with the usual `kubectl drain` options).
-- **Search** (`/`: fuzzy on the name, substring on status, roles, IPs, hosts and other columns), sorting by name, status or age, and a namespace picker.
+- **Search** (`/`: fuzzy on the name, substring on status, roles, IPs, hosts and other columns; `/-l app=web,tier!=db` filters by label selector, written as for `kubectl get -l`), sorting by name, status or age, and a namespace picker.
 - **Remembers** the open resource, namespace and sort order between runs.
 
 ## Requirements
 
 - A recent stable Rust toolchain (edition 2024) to build from source.
 - A reachable cluster and a kubeconfig.
-- `kubectl` in `PATH` for the pod shell.
+- `kubectl` in `PATH` for the pod shell and debug containers.
 - [metrics-server](https://github.com/kubernetes-sigs/metrics-server) is optional. Without it the
   usage columns and graphs stay empty and the list says `metrics n/a`.
 - A system clipboard for copying from the YAML pane (`arboard`).
@@ -87,7 +117,7 @@ Run the tests with `cargo test`.
 
 Options: `-n NAMESPACE` starts in a namespace, a resource name or alias starts on that list, and
 `--readonly` refuses every action that changes the cluster (delete, create, scale, restart, edit,
-cordon, drain, shell). The header shows a `READ-ONLY` badge. Port forwards still work.
+cordon, drain, shell, debug, apply, rollback, plugins, Flux). The header shows a `READ-ONLY` badge. Port forwards still work.
 `--debug` prints the connection steps (context, server, auth plugin, server version) to stderr before
 the UI opens; if startup hangs, the last line shows where.
 
@@ -123,9 +153,10 @@ Log view: `1` `2` `3` show the last 1, 5 or 15 minutes, `0` shows everything (up
 container names, `h` `l` pan sideways when not wrapping. `/` searches (ASCII case ignored) and shows only
 matching lines, `m` switches between matches and all lines, `n` `N` jump between matches, `Esc` clears.
 `p` switches to the previous instance of each container and back; time ranges do not apply there.
+`Ctrl+s` saves the lines held (only the matches while only they are shown) to a file.
 
 YAML view: `Space` folds, `s` shows service fields (managed fields, UID and so on), `v` starts a
-selection, `y` copies the selection or line, `Y` copies everything.
+selection, `y` copies the selection or line, `Y` copies everything, `Ctrl+s` saves it to a file.
 
 ## State file
 
@@ -159,6 +190,8 @@ Missing fields fall back to defaults and a damaged file is ignored, so it is saf
 - A type without a view of its own shows the server's printer columns, as `kubectl get` does. They
   are fetched as a second list: at most every 5 seconds after objects change, else once a minute. If the server
   does not send them, the list shows name, a guessed status, age and labels.
+- Saved files go to `~/.config/kolombo/saved/`, readable only by you. Logs and decoded Secrets saved
+  there can hold secrets; delete them when you are done.
 - A kept edit file is mode `0600` in the temp directory. After a failed Secret edit it holds the secret; delete
   it when you are done.
 - A drain or other change keeps running when you switch context, and stops half done if you quit.

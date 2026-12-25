@@ -13,6 +13,8 @@ pub enum View {
     Logs(Box<log_view::LogView>),
     PortForwards(TableState),
     Issues(Box<issues::Issues>),
+    History(Box<history::History>),
+    Apply(Box<apply::ApplyView>),
 }
 
 /// The namespace list, or a pod list, with the details opened from it.
@@ -119,6 +121,7 @@ pub fn watched<'a>(stack: &'a [View], ns_watch: &'a watch::Watch) -> Option<&'a 
     for view in stack.iter().rev() {
         match view {
             View::Yaml(_) | View::Logs(_) | View::Tree(_) => {}
+            View::History(_) | View::Apply(_) => return None, // they report their own failures
             View::Generic(g) => return Some(&g.watch),
             View::Listing(l) => return Some(l.pods.as_ref().map_or(ns_watch, |p| &p.watch)),
             // issues reports on its own watches
@@ -158,6 +161,12 @@ pub fn crumbs(stack: &[View]) -> Vec<String> {
         over => {
             let mut path = match below.last() {
                 Some(View::Listing(l)) => list_crumbs(l),
+                // without the details it may have been opened from
+                Some(View::Generic(g)) => {
+                    let mut path = vec!["Namespaces".into()];
+                    path.extend(g.base_crumbs());
+                    path
+                }
                 _ => crumbs(below),
             };
             match over {
@@ -169,6 +178,8 @@ pub fn crumbs(stack: &[View]) -> Vec<String> {
                     path.push("Logs".into());
                 }
                 View::Tree(t) => path.extend([t.title(), "Tree".into()]),
+                View::History(h) => path.extend([h.of.name.clone(), "History".into()]),
+                View::Apply(a) => path.extend([a.file.clone(), "Apply".into()]),
                 _ => {}
             }
             path
@@ -197,9 +208,12 @@ pub fn hints(stack: &[View]) -> Hints {
     match stack.last() {
         Some(View::PortForwards(_)) => PF_HINTS,
         Some(View::Tree(_)) => TREE_HINTS,
+        Some(View::Helm(h)) if h.in_history() => HISTORY_HINTS,
         Some(View::Helm(_)) => HELM_HINTS,
         Some(View::Dashboard(_)) => DASHBOARD_HINTS,
         Some(View::Issues(_)) => ISSUE_HINTS,
+        Some(View::History(_)) => HISTORY_HINTS,
+        Some(View::Apply(_)) => APPLY_HINTS,
         Some(View::Generic(g)) => g.hints(),
         Some(View::Yaml(_)) => YAML_HINTS,
         Some(View::Logs(_)) => LOG_HINTS,

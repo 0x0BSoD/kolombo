@@ -129,7 +129,7 @@ fn route_services(o: &DynamicObject) -> HashSet<(String, String)> {
         .collect()
 }
 
-fn ingress_services(o: &DynamicObject) -> HashSet<(String, String)> {
+pub(crate) fn ingress_services(o: &DynamicObject) -> HashSet<(String, String)> {
     let spec = &o.data["spec"];
     let paths = arr(&spec["rules"])
         .flat_map(|r| arr(&r["http"]["paths"]))

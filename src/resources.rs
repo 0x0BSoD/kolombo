@@ -30,6 +30,7 @@ pub enum Target {
     Helm,
     PortForwards,
     Issues,
+    Apply,
     Generic, // any other type, through the untyped list
 }
 
@@ -42,6 +43,7 @@ impl ResourceInfo {
             ("", "helmreleases") => Target::Helm,
             ("", "portforwards") => Target::PortForwards,
             ("", "issues") => Target::Issues,
+            ("", "apply") => Target::Apply,
             _ => Target::Generic,
         }
     }
@@ -78,6 +80,7 @@ pub fn builtin() -> Vec<ResourceInfo> {
         helm(),
         port_forwards(),
         issues(),
+        apply(),
     ]
 }
 
@@ -88,6 +91,18 @@ fn helm() -> ResourceInfo {
         singular: "helmrelease".into(),
         short_names: vec!["helm".into(), "hr".into(), "releases".into()],
         kind: "HelmRelease".into(),
+        version: "v1".into(),
+        ..Default::default()
+    }
+}
+
+/// Not an API resource: applying a YAML file.
+fn apply() -> ResourceInfo {
+    ResourceInfo {
+        name: "apply".into(),
+        singular: "apply".into(),
+        short_names: Vec::new(),
+        kind: "Apply".into(),
         version: "v1".into(),
         ..Default::default()
     }
@@ -209,6 +224,7 @@ async fn probe(client: &Client) -> Probe {
         out.push(helm());
         out.push(port_forwards());
         out.push(issues());
+        out.push(apply());
     }
     Probe {
         types: out,

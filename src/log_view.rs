@@ -516,6 +516,25 @@ impl LogView {
         false
     }
 
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// The lines held, with full timestamps; only the matches while only they are shown.
+    pub fn text(&self) -> String {
+        let needle = self.query.to_ascii_lowercase();
+        let filter = if self.only { needle.as_str() } else { "" };
+        let buf = self.shared.lock().unwrap();
+        let mut out = String::new();
+        for line in buf.lines.iter().filter(|l| matches(l, filter)) {
+            let at = k8s_openapi::jiff::Timestamp::from_nanosecond(line.ts)
+                .map_or_else(|_| line.clock.clone(), |t| t.to_string());
+            let name = buf.names.get(line.container).map_or("", String::as_str);
+            out.push_str(&format!("{at} {name} {}\n", line.text));
+        }
+        out
+    }
+
     pub fn render(&mut self, frame: &mut Frame, area: Rect, message: &str) {
         let border = if self.full { 0 } else { 2 };
         self.height = area.height.saturating_sub(border).max(1) as usize;

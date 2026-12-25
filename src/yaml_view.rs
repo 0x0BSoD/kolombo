@@ -26,6 +26,12 @@ const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration";
 pub enum Outcome {
     Close,
     Copy(String),
+    /// Write everything to a file: the text, and whether it holds decoded Secret values.
+    Save {
+        name: String,
+        text: String,
+        decoded: bool,
+    },
 }
 
 pub struct YamlView {
@@ -304,6 +310,14 @@ impl YamlView {
         match key.code {
             KeyCode::Char('d') if ctrl => self.cursor += half,
             KeyCode::Char('u') if ctrl => self.cursor = self.cursor.saturating_sub(half),
+            // before plain `s`, which this also is
+            KeyCode::Char('s') if ctrl => {
+                return Some(Outcome::Save {
+                    name: self.name.clone(),
+                    text: self.lines.join("\n"),
+                    decoded: self.decoded,
+                });
+            }
             KeyCode::Char('j') | KeyCode::Down => self.cursor += 1,
             KeyCode::Char('k') | KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Char('g') => self.cursor = 0,

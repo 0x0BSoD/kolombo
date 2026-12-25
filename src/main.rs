@@ -1,8 +1,10 @@
 #[cfg(test)]
 mod app_tests;
+mod apply;
 mod argo_panes;
 mod batch_panes;
 mod capi_panes;
+mod config;
 mod container_view;
 mod core_panes;
 mod dashboard;
@@ -10,18 +12,23 @@ mod drain;
 mod events;
 #[cfg(test)]
 mod fake;
+mod flux;
 mod generic_view;
 mod helm;
+mod history;
 mod images;
 mod issues;
 mod log_view;
 mod net_panes;
 mod nodes;
+mod object_tree;
 mod ops_panes;
 mod panes;
 mod port_forward;
 mod resources;
 mod sanitize;
+mod save;
+mod selector;
 mod shell;
 mod spinner;
 mod state;
@@ -40,6 +47,7 @@ use k8s_openapi::{
     jiff,
     serde::{Serialize, de::DeserializeOwned},
 };
+use kube::core::SelectorExt;
 use kube::{
     Api, Client, Resource, ResourceExt,
     api::{DeleteParams, ListParams, Patch, PatchParams, PostParams},
@@ -103,11 +111,12 @@ struct Item {
     name: String,
     forwarded: bool, // has a live port forward: marked next to the name
     status: String,
-    created: i64,                        // unix seconds
-    labels: Vec<(String, String)>,       // user labels only, sorted by key
-    pod: Option<PodCols>,                // pod-only columns; None for namespaces
-    node: Option<nodes::NodeCols>,       // node-only columns
-    extra: Option<Vec<(String, Color)>>, // workload columns, in the order of `panes::columns`
+    created: i64,                         // unix seconds
+    labels: Vec<(String, String)>,        // user labels only, sorted by key
+    pod: Option<PodCols>,                 // pod-only columns; None for namespaces
+    node: Option<nodes::NodeCols>,        // node-only columns
+    extra: Option<Vec<(String, Color)>>,  // workload columns, in the order of `panes::columns`
+    selectable: BTreeMap<String, String>, // every label; filled only for a selector search
 }
 
 /// True for `kubernetes.io/...` and `*.kubernetes.io/...` keys (system-managed).
@@ -146,6 +155,7 @@ fn ns_item(ns: &Namespace) -> Item {
         pod: None,
         node: None,
         extra: None,
+        selectable: Default::default(),
     }
 }
 
@@ -365,6 +375,7 @@ fn pod_item(pod: &Pod, all: bool) -> Item {
         pod: Some(pod_cols(pod)),
         node: None,
         extra: None,
+        selectable: Default::default(),
     }
 }
 
@@ -866,10 +877,18 @@ const TREE_HINTS: Hints = &[
 ];
 const HELM_HINTS: Hints = &[
     ("Enter", "resource tree"),
+    ("H", "history"),
     ("y", "values"),
     ("j/k", "move"),
     (":", "resource"),
     ("Esc/q", "dashboard"),
+];
+const HISTORY_HINTS: Hints = &[("Enter", "roll back"), ("j/k", "move"), ("Esc/q", "back")];
+const APPLY_HINTS: Hints = &[
+    ("Enter", "apply"),
+    ("F", "force"),
+    ("j/k", "scroll"),
+    ("Esc/q", "back"),
 ];
 const ISSUE_HINTS: Hints = &[
     ("Enter", "open"),
@@ -888,11 +907,13 @@ const SERVICE_HINTS: Hints = &[
     ("Enter", "pods"),
     ("l", "logs"),
     ("^f", "port forward"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -904,11 +925,13 @@ const SERVICE_HINTS_NS: Hints = &[
     ("l", "logs"),
     ("^f", "port forward"),
     ("^n", "namespace"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -923,6 +946,7 @@ const DASHBOARD_HINTS: Hints = &[
 ];
 
 const LIST_HINTS: Hints = &[
+    ("!", "plugins"),
     ("Enter", "pods"),
     ("/", "search"),
     (":", "resource"),
@@ -938,6 +962,7 @@ const LIST_HINTS: Hints = &[
 ];
 // No ^n for pods: a pod can't be made from a name alone.
 const POD_HINTS: Hints = &[
+    ("!", "plugins"),
     ("/", "search"),
     ("Enter", "logs"),
     ("^f", "port forward"),
@@ -947,6 +972,7 @@ const POD_HINTS: Hints = &[
     ("e", "edit"),
     ("y", "yaml"),
     ("^s", "shell"),
+    ("D", "debug"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -954,6 +980,7 @@ const POD_HINTS: Hints = &[
     ("Esc/q", "back"),
 ];
 const DETAILS_HINTS: Hints = &[
+    ("!", "plugins"),
     ("e", "edit"),
     ("y", "yaml"),
     ("^n", "new"),
@@ -961,6 +988,7 @@ const DETAILS_HINTS: Hints = &[
     ("Esc", "back"),
 ];
 const POD_DETAILS_HINTS: Hints = &[
+    ("!", "plugins"),
     ("^f", "port forward"),
     ("j/k", "select"),
     ("Enter", "container"),
@@ -968,6 +996,7 @@ const POD_DETAILS_HINTS: Hints = &[
     ("e", "edit"),
     ("y", "yaml"),
     ("^s", "shell"),
+    ("D", "debug"),
     ("^d", "delete"),
     ("Esc", "back"),
 ];
@@ -976,9 +1005,11 @@ const CONTAINER_HINTS: Hints = &[
     ("l", "logs"),
     ("y", "yaml"),
     ("^s", "shell"),
+    ("D", "debug"),
     ("Esc", "back"),
 ];
 const LOG_HINTS: Hints = &[
+    ("^s", "save"),
     ("/", "search"),
     ("n/N", "next/prev match"),
     ("m", "matches only"),
@@ -1002,6 +1033,7 @@ const NODE_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1025,11 +1057,13 @@ const CRONJOB_HINTS_NS: Hints = &[
     ("t", "run now"),
     ("S", "suspend/resume"),
     ("^n", "namespace"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("^d", "delete"),
     ("Esc", "back"),
 ];
@@ -1037,11 +1071,13 @@ const CRONJOB_HINTS: Hints = &[
     ("Enter", "jobs"),
     ("t", "run now"),
     ("S", "suspend/resume"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("^d", "delete"),
     ("Esc", "back"),
 ];
@@ -1049,11 +1085,13 @@ const WORKLOAD_HINTS_NS: Hints = &[
     ("Enter", "pods"),
     ("l", "logs"),
     ("^n", "namespace"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1084,11 +1122,13 @@ const GENERIC_DETAILS_HINTS_NS: Hints = &[
 const WORKLOAD_HINTS: Hints = &[
     ("Enter", "pods"),
     ("l", "logs"),
+    ("T", "tree"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1102,11 +1142,32 @@ const SCALE_HINTS_NS: Hints = &[
     ("s", "scale"),
     ("R", "restart"),
     ("^n", "namespace"),
+    ("T", "tree"),
+    ("H", "history"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
+    ("Space", "select"),
+    ("^d", "delete"),
+    ("< >", "sort column"),
+    ("A", "asc/desc"),
+    ("Esc", "back"),
+];
+const SCALE_ONLY_HINTS_NS: Hints = &[
+    ("Enter", "pods"),
+    ("l", "logs"),
+    ("s", "scale"),
+    ("^n", "namespace"),
+    ("T", "tree"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1118,15 +1179,60 @@ const SCALE_HINTS: Hints = &[
     ("l", "logs"),
     ("s", "scale"),
     ("R", "restart"),
+    ("T", "tree"),
+    ("H", "history"),
     ("d", "describe"),
     ("/", "search"),
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
+    ("Esc", "back"),
+];
+const SCALE_ONLY_HINTS: Hints = &[
+    ("Enter", "pods"),
+    ("l", "logs"),
+    ("s", "scale"),
+    ("T", "tree"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("!", "plugins"),
+    ("Space", "select"),
+    ("^d", "delete"),
+    ("< >", "sort column"),
+    ("A", "asc/desc"),
+    ("Esc", "back"),
+];
+const FLUX_HINTS_NS: Hints = &[
+    ("r", "reconcile"),
+    ("S", "suspend/resume"),
+    ("^n", "namespace"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("!", "plugins"),
+    ("^d", "delete"),
+    ("Esc", "back"),
+];
+const FLUX_HINTS: Hints = &[
+    ("r", "reconcile"),
+    ("S", "suspend/resume"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("!", "plugins"),
+    ("^d", "delete"),
     ("Esc", "back"),
 ];
 // Argo CD Applications: Enter walks to the resource tree.
@@ -1142,6 +1248,7 @@ const ARGO_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1159,6 +1266,7 @@ const ARGO_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1174,6 +1282,23 @@ const HOP_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
+    ("Space", "select"),
+    ("^d", "delete"),
+    ("< >", "sort column"),
+    ("A", "asc/desc"),
+    ("Esc", "back"),
+];
+const INGRESS_HINTS_NS: Hints = &[
+    ("Enter", "open next"),
+    ("^n", "namespace"),
+    ("T", "tree"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1187,6 +1312,22 @@ const HOP_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
+    ("Space", "select"),
+    ("^d", "delete"),
+    ("< >", "sort column"),
+    ("A", "asc/desc"),
+    ("Esc", "back"),
+];
+const INGRESS_HINTS: Hints = &[
+    ("Enter", "open next"),
+    ("T", "tree"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1202,6 +1343,7 @@ const ROUTES_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1216,6 +1358,7 @@ const ROUTES_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1242,6 +1385,7 @@ const GENERIC_DETAILS_HINTS: Hints = &[
     ("Esc", "back"),
 ];
 const SECRET_YAML_HINTS: Hints = &[
+    ("^s", "save"),
     ("x", "decode"),
     ("j/k", "move"),
     ("Space", "fold"),
@@ -1252,6 +1396,7 @@ const SECRET_YAML_HINTS: Hints = &[
     ("Esc", "back"),
 ];
 const YAML_HINTS: Hints = &[
+    ("^s", "save"),
     ("j/k", "move"),
     ("g/G", "top/bottom"),
     ("^d/^u", "page"),
@@ -1858,6 +2003,8 @@ async fn main() -> anyhow::Result<()> {
         if types.is_empty() {
             types = resources::builtin(); // discovery failed; `po`, `ns` and friends still work
         }
+        let (config, _) = config::Config::load(config_path().as_deref());
+        let query = config.expand(&query).to_string();
         let info = resources::matches(&types, &query, &SkimMatcherV2::default())
             .into_iter()
             .next()
@@ -1933,10 +2080,26 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Set by `--readonly`: every action that changes the cluster is refused.
+#[cfg(not(test))]
 static READONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// one flag per test thread, or a test of read-only mode would refuse another test's changes
+#[cfg(test)]
+thread_local! {
+    static READONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn set_readonly(on: bool) {
+    #[cfg(not(test))]
+    READONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    READONLY.set(on);
+}
 
 fn readonly() -> bool {
-    READONLY.load(std::sync::atomic::Ordering::Relaxed)
+    #[cfg(not(test))]
+    return READONLY.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    return READONLY.get();
 }
 
 /// Set by `--debug`: startup steps go to stderr. Cleared before the TUI takes the terminal.
@@ -1976,6 +2139,10 @@ fn debug_kubeconfig() {
     }
 }
 
+fn config_path() -> Option<std::path::PathBuf> {
+    Some(state::default_path()?.with_file_name("config.yaml"))
+}
+
 /// `[--readonly] [--debug] [-n|--namespace NAME] [RESOURCE]`
 fn parse_args(
     args: impl Iterator<Item = String>,
@@ -1991,7 +2158,7 @@ fn parse_args(
         } else if let Some(v) = a.strip_prefix("--namespace=") {
             namespace = Some(v.to_string());
         } else if a == "--readonly" || a == "--read-only" {
-            READONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+            set_readonly(true);
         } else if a == "--debug" {
             DEBUG.store(true, std::sync::atomic::Ordering::Relaxed);
         } else if a.starts_with('-') {
@@ -2227,6 +2394,34 @@ enum Modal {
         key: String,
         yes: bool,
     }, // run a CronJob now
+    Rollback {
+        of: history::Workload,
+        to: history::Revision,
+        yes: bool,
+    },
+    Debug {
+        pod: String,
+        containers: Vec<String>,
+        sel: usize, // the container to debug
+        image: String,
+    },
+    ApplyFile(String), // the path being typed
+    Apply {
+        objects: usize,
+        force: bool,
+        yes: bool,
+    },
+    Plugins {
+        object: config::Object,
+        plugins: Vec<config::Plugin>,
+        sel: usize,
+    },
+    HelmRollback {
+        namespace: String,
+        name: String,
+        revision: u32,
+        yes: bool,
+    },
     Notice(String), // stays until dismissed
     Contexts {
         query: String,
@@ -2349,6 +2544,30 @@ fn render_modal(
 ) {
     match modal {
         Modal::PortForward(dialog) => dialog.render(frame),
+        Modal::Debug {
+            pod,
+            containers,
+            sel,
+            image,
+        } => {
+            let area = frame
+                .area()
+                .centered(Constraint::Percentage(60), Constraint::Length(7));
+            frame.render_widget(Clear, area);
+            let target = containers.get(*sel).map_or("", String::as_str);
+            let lines = vec![
+                Line::from(format!("Image: {image}▏")),
+                Line::from(format!("Target container: {target}  (↑/↓)")),
+                Line::raw(""),
+                Line::styled(
+                    "It cannot be removed again until the pod is deleted.",
+                    Style::new().fg(Color::Yellow),
+                ),
+                Line::styled("Enter adds it, Esc cancels.", Style::new().fg(theme::DIM)),
+            ];
+            let block = Block::bordered().title(format!(" Debug {pod} "));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Modal::Delete { names, kind, yes } => {
             let area = frame
                 .area()
@@ -2744,6 +2963,77 @@ fn render_modal(
             frame.render_widget(Clear, area);
             frame.render_widget(paragraph, area);
         }
+        Modal::Plugins {
+            object,
+            plugins,
+            sel,
+        } => {
+            let height = plugins.len().min(12) as u16 + 2;
+            let area = frame
+                .area()
+                .centered(Constraint::Percentage(50), Constraint::Length(height));
+            frame.render_widget(Clear, area);
+            let rows = plugins
+                .iter()
+                .map(|p| ListItem::new(format!("{}  ({})", p.name, p.command)));
+            let list = List::new(rows)
+                .block(Block::bordered().title(format!(" Run on {} ", object.name)))
+                .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            let mut state = ratatui::widgets::ListState::default().with_selected(Some(*sel));
+            frame.render_stateful_widget(list, area, &mut state);
+        }
+        Modal::ApplyFile(path) => {
+            let area = frame
+                .area()
+                .centered(Constraint::Percentage(70), Constraint::Length(3));
+            frame.render_widget(Clear, area);
+            frame.render_widget(
+                Paragraph::new(path.as_str()).block(
+                    Block::bordered().title(" YAML file to apply (Enter preview, Esc cancel) "),
+                ),
+                area,
+            );
+            frame.set_cursor_position((area.x + 1 + path.chars().count() as u16, area.y + 1));
+        }
+        Modal::Apply {
+            objects,
+            force,
+            yes,
+        } => render_confirm(
+            frame,
+            " Apply (y/n, Enter) ",
+            format!("Apply {objects} object(s) to the cluster?"),
+            if *force {
+                "fields owned by others are taken over"
+            } else {
+                "server-side apply, as previewed"
+            },
+            *yes,
+        ),
+        Modal::HelmRollback {
+            namespace,
+            name,
+            revision,
+            yes,
+        } => render_confirm(
+            frame,
+            " Roll back (y/n, Enter) ",
+            sanitize::clean(&format!(
+                "Roll release {namespace}/{name} back to revision {revision}?"
+            )),
+            "runs `helm rollback`, hooks included",
+            *yes,
+        ),
+        Modal::Rollback { of, to, yes } => render_confirm(
+            frame,
+            " Roll back (y/n, Enter) ",
+            format!(
+                "Roll {}/{} back to revision {}?",
+                of.namespace, of.name, to.number
+            ),
+            &format!("images: {}", to.images),
+            *yes,
+        ),
         Modal::Trigger { key, yes } => render_confirm(
             frame,
             " Run now (y/n, Enter) ",
@@ -2944,7 +3234,7 @@ fn spawn_op(
 ) {
     if readonly() {
         // The future is dropped unpolled, so nothing reaches the cluster. This is the one choke
-        // point for delete, create, scale, restart, edit-save, cordon and drain.
+        // point for delete, create, scale, restart, edit-save, cordon, drain and rollback.
         let _ = tx.send(Done {
             id: u64::MAX, // matches no Activity entry
             message: Some(format!("read-only mode: not done: {label}")),
@@ -3103,8 +3393,8 @@ fn visible_order(items: &[Item], list: &ListView, matcher: &SkimMatcherV2) -> Ve
 /// What a list shows: filtered by the query, or sorted by the chosen column when there is none.
 fn visible_items<'a>(items: &'a [Item], list: &ListView, matcher: &SkimMatcherV2) -> Vec<&'a Item> {
     let mut visible = filter(items, &list.query, matcher);
-    // With a query, fuzzy rank wins; otherwise apply the chosen sort.
-    if list.query.is_empty() {
+    // With a text query, fuzzy rank wins; otherwise apply the chosen sort.
+    if list.query.is_empty() || selector::is_selector(&list.query) {
         visible.sort_by(|a, b| match list.sort_col {
             Column::Name => a.name.cmp(&b.name),
             Column::Status => a.status.cmp(&b.status),
@@ -3122,6 +3412,12 @@ fn visible_items<'a>(items: &'a [Item], list: &ListView, matcher: &SkimMatcherV2
 fn filter<'a>(items: &'a [Item], query: &str, matcher: &SkimMatcherV2) -> Vec<&'a Item> {
     if query.is_empty() {
         return items.iter().collect();
+    }
+    if selector::is_selector(query) {
+        // nothing while it is invalid: showing everything would let bulk actions hit everything
+        return selector::parse(query).map_or_else(Vec::new, |s| {
+            items.iter().filter(|i| s.matches(&i.selectable)).collect()
+        });
     }
     let needle = query.to_lowercase();
     let mut scored: Vec<(Option<i64>, &Item)> = items
@@ -3449,7 +3745,11 @@ fn render_list(
         let text = if list.query.is_empty() {
             "nothing here - Ctrl+n changes namespace".to_string()
         } else {
-            format!("no match for \"{}\" - Esc clears the search", list.query)
+            if selector::is_selector(&list.query) && selector::parse(&list.query).is_none() {
+                "not a valid selector yet, such as -l app=web,tier!=db".to_string()
+            } else {
+                format!("no match for \"{}\" - Esc clears the search", list.query)
+            }
         };
         let inner = Block::bordered().inner(area);
         if inner.height > 3 {
@@ -3530,6 +3830,12 @@ enum Flow {
         pod: String,
         container: String,
     },
+    Debug {
+        pod: String,
+        container: String,
+        image: String,
+    },
+    Plugin(Vec<String>), // program and arguments
 }
 
 /// Which store the object to edit is in.
@@ -3592,6 +3898,8 @@ struct App<'a> {
     state: state::State,
     saved: state::State, // what the file holds right now
     switching: Option<Switching>,
+    save_dir: Option<std::path::PathBuf>, // where `Ctrl+s` writes
+    config: config::Config,
 }
 
 impl<'a> App<'a> {
@@ -3615,6 +3923,8 @@ impl<'a> App<'a> {
             activity,
             notices,
         } = ops;
+        let (config, warning) = config::Config::load(config_path().as_deref());
+        let notice = if notice.is_empty() { warning } else { notice };
         // Spinners of the previous session are gone with it; operations are still running.
         activity.items.retain(|a| a.mutates);
         if !ns_watch.listed() {
@@ -3652,6 +3962,8 @@ impl<'a> App<'a> {
             saved: state.clone(),
             state,
             switching: None,
+            save_dir: save::dir(),
+            config,
         };
         app.reopen();
         app
@@ -3685,6 +3997,7 @@ impl<'a> App<'a> {
                 | resources::Target::Dashboard
                 | resources::Target::Helm
                 | resources::Target::Issues
+                | resources::Target::Apply
                 | resources::Target::PortForwards => {}
                 resources::Target::Generic => {
                     let view = open_generic(
@@ -3769,6 +4082,81 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Write logs or YAML to a file and say where.
+    fn save(&mut self, name: &str, extension: &str, text: &str, decoded: bool) {
+        let written = match &self.save_dir {
+            Some(dir) => save::write(dir, name, extension, text),
+            None => Err(std::io::Error::other("no home directory")),
+        };
+        self.message = match written {
+            Ok(path) if decoded => format!(
+                "saved to {} - it holds the decoded secret values",
+                path.display()
+            ),
+            Ok(path) => format!("saved to {}", path.display()),
+            Err(e) => format!("save failed: {e}"),
+        };
+    }
+
+    /// `D`: ask for the image of a debug container, next to `container` or one of the pod's.
+    fn ask_debug(&mut self, pod: String, container: Option<String>) {
+        if readonly() {
+            self.message = "read-only mode: debugging is disabled".into();
+            return;
+        }
+        let Some(object) = views::pods(&self.stack).and_then(|p| find_in(&p.store, &pod)) else {
+            return;
+        };
+        let containers = container_names(&object);
+        let wanted = container.or_else(|| default_container(&object).map(|c| c.name.clone()));
+        let sel = wanted
+            .and_then(|w| containers.iter().position(|c| *c == w))
+            .unwrap_or(0);
+        self.modal = Some(Modal::Debug {
+            pod,
+            containers,
+            sel,
+            image: "busybox".into(),
+        });
+    }
+
+    /// Read the file and show what applying it would change.
+    fn open_apply(&mut self, path: &str) {
+        let namespace = match views::level(&self.stack) {
+            View::Generic(g) => g.scope.clone(),
+            View::Listing(l) => l.pods.as_ref().and_then(|p| p.scope.clone()),
+            _ => None,
+        };
+        match apply::ApplyView::open(self.rt, self.client, path.trim(), namespace) {
+            Ok(view) => self.stack.push(View::Apply(Box::new(view))),
+            Err(e) => self.message = format!("cannot apply {path}: {e}"),
+        }
+    }
+
+    /// `!`: the configured commands for this kind of object.
+    fn ask_plugins(&mut self, kind: &str, namespace: String, name: String) {
+        if readonly() {
+            self.message = "read-only mode: plugins are disabled".into();
+            return;
+        }
+        let plugins = self.config.plugins_for(kind);
+        if plugins.is_empty() {
+            self.message = format!("no plugin for {kind} in config.yaml");
+            return;
+        }
+        let context = &self.info.context;
+        self.modal = Some(Modal::Plugins {
+            object: config::Object {
+                context: (context != NO_CONTEXT).then(|| context.clone()),
+                kind: kind.to_string(),
+                namespace,
+                name,
+            },
+            plugins,
+            sel: 0,
+        });
+    }
+
     /// Open the `:` popup.
     fn command(&mut self) {
         self.modal = Some(Modal::Command {
@@ -3836,6 +4224,7 @@ impl<'a> App<'a> {
                 self.state.sort.resource,
             )))),
             resources::Target::Pods
+            | resources::Target::Apply // opened by the `:` popup itself
             | resources::Target::Namespaces
             | resources::Target::PortForwards => None,
         };
@@ -3990,6 +4379,8 @@ impl<'a> App<'a> {
 
         // Snapshot of the active level's informer cache; changes as watch events arrive.
         let level = views::listing(&self.stack);
+        // every label, only when the search asks about labels
+        let select = selector::is_selector(&level.list.query);
         let items: Vec<Item> = match &level.pods {
             Some(p) => {
                 let marks = port_forward::marked(
@@ -4004,12 +4395,28 @@ impl<'a> App<'a> {
                         let item = pod_item(o, p.scope.is_none());
                         Item {
                             forwarded: marks.contains(&item.name),
+                            selectable: if select {
+                                o.labels().clone()
+                            } else {
+                                Default::default()
+                            },
                             ..item
                         }
                     })
                     .collect()
             }
-            None => store.state().iter().map(|o| ns_item(o)).collect(),
+            None => store
+                .state()
+                .iter()
+                .map(|o| Item {
+                    selectable: if select {
+                        o.labels().clone()
+                    } else {
+                        Default::default()
+                    },
+                    ..ns_item(o)
+                })
+                .collect(),
         };
         // Copy of the latest usage numbers (cloned so the lock isn't held while drawing).
         let metrics: Option<Arc<MetricsState>> = level
@@ -4043,6 +4450,7 @@ impl<'a> App<'a> {
         }
         let res_matches: Vec<resources::ResourceInfo> = match &self.modal {
             Some(Modal::Command { query, .. }) => {
+                let query = self.config.expand(query);
                 resources::matches(&resource_types.get(), query, &self.matcher)
             }
             _ => vec![],
@@ -4163,6 +4571,8 @@ impl<'a> App<'a> {
             Some(View::Tree(t)) => t.render(frame, body, status),
             Some(View::Helm(h)) => h.render(frame, body, status),
             Some(View::Dashboard(d)) => d.render(frame, body, info, status),
+            Some(View::Apply(a)) => a.render(frame, body, status),
+            Some(View::History(h)) => h.render(frame, body, status),
             Some(View::Issues(i)) => i.render(frame, body, status),
             Some(View::Generic(g)) => g.render(frame, body, status),
             Some(View::Listing(l)) => {
@@ -4446,6 +4856,142 @@ impl<'a> App<'a> {
                     }
                     _ => Some(Modal::ArgoSync { key: k, yes }),
                 },
+                Modal::Debug {
+                    pod,
+                    containers,
+                    mut sel,
+                    mut image,
+                } => {
+                    match key.code {
+                        KeyCode::Esc => return None,
+                        KeyCode::Enter if !image.is_empty() => {
+                            let container = containers.get(sel).cloned()?;
+                            return Some(Flow::Debug {
+                                pod,
+                                container,
+                                image,
+                            });
+                        }
+                        KeyCode::Up => sel = sel.saturating_sub(1),
+                        KeyCode::Down | KeyCode::Tab => {
+                            sel = (sel + 1).min(containers.len().saturating_sub(1))
+                        }
+                        KeyCode::Backspace => {
+                            image.pop();
+                        }
+                        // no image reference has spaces
+                        KeyCode::Char(c) if !ctrl && !c.is_whitespace() => image.push(c),
+                        _ => {}
+                    }
+                    Some(Modal::Debug {
+                        pod,
+                        containers,
+                        sel,
+                        image,
+                    })
+                }
+                Modal::Plugins {
+                    object,
+                    plugins,
+                    mut sel,
+                } => {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => return None,
+                        KeyCode::Enter => {
+                            match plugins.get(sel)?.argv(&object) {
+                                Ok(argv) => return Some(Flow::Plugin(argv)),
+                                Err(e) => self.message = format!("not run: {e}"),
+                            }
+                            return None;
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => sel = sel.saturating_sub(1),
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            sel = (sel + 1).min(plugins.len().saturating_sub(1))
+                        }
+                        _ => {}
+                    }
+                    Some(Modal::Plugins {
+                        object,
+                        plugins,
+                        sel,
+                    })
+                }
+                Modal::HelmRollback {
+                    namespace,
+                    name,
+                    revision,
+                    yes,
+                } => match key.code {
+                    code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
+                        if let Some(View::Helm(view)) = self.stack.last_mut() {
+                            view.close_history();
+                        }
+                        let context = &self.info.context;
+                        let context = (context != NO_CONTEXT).then(|| context.clone());
+                        let label = format!("rolling back {name}");
+                        let work = helm::rollback(context, namespace, name, revision);
+                        spawn_op(rt, tx, self.activity, label, work);
+                        None
+                    }
+                    KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => None,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l') => {
+                        Some(Modal::HelmRollback {
+                            namespace,
+                            name,
+                            revision,
+                            yes: !yes,
+                        })
+                    }
+                    _ => Some(Modal::HelmRollback {
+                        namespace,
+                        name,
+                        revision,
+                        yes,
+                    }),
+                },
+                Modal::ApplyFile(mut path) => match key.code {
+                    KeyCode::Enter if !path.is_empty() => {
+                        self.open_apply(&path);
+                        None
+                    }
+                    KeyCode::Esc => None,
+                    KeyCode::Char(c) if !ctrl => {
+                        path.push(c);
+                        Some(Modal::ApplyFile(path))
+                    }
+                    KeyCode::Backspace => {
+                        path.pop();
+                        Some(Modal::ApplyFile(path))
+                    }
+                    _ => Some(Modal::ApplyFile(path)),
+                },
+                Modal::Apply {
+                    objects,
+                    force,
+                    yes,
+                } => match key.code {
+                    code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
+                        if let Some(View::Apply(view)) = self.stack.last_mut() {
+                            let work = view.start();
+                            let label = format!("applying {}", view.file);
+                            spawn_op(rt, tx, self.activity, label, work);
+                        }
+                        None
+                    }
+                    KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => None,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l') => {
+                        Some(Modal::Apply {
+                            objects,
+                            force,
+                            yes: !yes,
+                        })
+                    }
+                    _ => Some(Modal::Apply {
+                        objects,
+                        force,
+                        yes,
+                    }),
+                },
                 Modal::Notice(text) => match key.code {
                     KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => None,
                     _ => Some(Modal::Notice(text)),
@@ -4474,6 +5020,19 @@ impl<'a> App<'a> {
                         Some(Modal::Trigger { key: k, yes: !yes })
                     }
                     _ => Some(Modal::Trigger { key: k, yes }),
+                },
+                Modal::Rollback { of, to, yes } => match key.code {
+                    code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
+                        let label = format!("rolling back {}", of.name);
+                        let work = history::rollback(client.clone(), of, to);
+                        spawn_op(rt, tx, self.activity, label, work);
+                        None
+                    }
+                    KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => None,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l') => {
+                        Some(Modal::Rollback { of, to, yes: !yes })
+                    }
+                    _ => Some(Modal::Rollback { of, to, yes }),
                 },
                 Modal::Contexts {
                     mut query,
@@ -4739,6 +5298,14 @@ impl<'a> App<'a> {
                                         self.stack.push(View::PortForwards(TableState::default()));
                                     }
                                 }
+                                Some(r) if r.target() == resources::Target::Apply => {
+                                    if readonly() {
+                                        self.message = "read-only mode: apply is disabled".into();
+                                    } else {
+                                        self.modal = Some(Modal::ApplyFile(String::new()));
+                                        return None; // or the `:` popup's closing would drop it
+                                    }
+                                }
                                 Some(r) => self.go_to(r.clone(), selected.clone()),
                             }
                             None
@@ -4879,11 +5446,21 @@ impl<'a> App<'a> {
                             Err(e) => format!("copy failed: {e:#}"),
                         };
                     }
+                    Some(Outcome::Save {
+                        name,
+                        text,
+                        decoded,
+                    }) => self.save(&name, "yaml", &text, decoded),
                     None => {}
                 }
                 return None;
             }
             Some(View::Logs(l)) => {
+                if ctrl && key.code == KeyCode::Char('s') && !l.typing() {
+                    let (name, text) = (l.title().to_string(), l.text());
+                    self.save(&name, "log", &text, false);
+                    return None;
+                }
                 if l.handle_key(key) {
                     views::truncate(&mut self.stack, self.activity, below);
                 }
@@ -4907,6 +5484,22 @@ impl<'a> App<'a> {
                         self.stack.push(View::Dashboard(dashboard));
                     }
                     Some(helm::Act::Command) => self.command(),
+                    Some(helm::Act::Rollback {
+                        namespace,
+                        name,
+                        revision,
+                    }) => {
+                        if readonly() {
+                            self.message = "read-only mode: rollback is disabled".into();
+                        } else {
+                            self.modal = Some(Modal::HelmRollback {
+                                namespace,
+                                name,
+                                revision,
+                                yes: false,
+                            });
+                        }
+                    }
                     Some(helm::Act::Tree(src)) => {
                         let tree = tree_view::TreeView::open(rt, client, src);
                         self.stack.push(View::Tree(tree));
@@ -4932,6 +5525,34 @@ impl<'a> App<'a> {
                     }
                     Some(issues::Act::Command) => self.command(),
                     Some(issues::Act::Open(problem)) => self.open_problem(problem),
+                    None => {}
+                }
+                return None;
+            }
+            Some(View::History(h)) => {
+                match h.handle_key(key) {
+                    Some(history::Act::Close) => {
+                        views::truncate(&mut self.stack, self.activity, below)
+                    }
+                    Some(history::Act::Rollback(of, to)) => {
+                        self.modal = Some(Modal::Rollback { of, to, yes: false })
+                    }
+                    None => {}
+                }
+                return None;
+            }
+            Some(View::Apply(a)) => {
+                match a.handle_key(key) {
+                    Some(apply::Act::Close) => {
+                        views::truncate(&mut self.stack, self.activity, below)
+                    }
+                    Some(apply::Act::Confirm { changes, force }) => {
+                        self.modal = Some(Modal::Apply {
+                            objects: changes,
+                            force,
+                            yes: false,
+                        })
+                    }
                     None => {}
                 }
                 return None;
@@ -5082,6 +5703,20 @@ impl<'a> App<'a> {
                 Some(generic_view::Action::Trigger(key)) => {
                     self.modal = Some(Modal::Trigger { key, yes: false });
                 }
+                Some(generic_view::Action::Save {
+                    name,
+                    text,
+                    decoded,
+                }) => self.save(&name, "yaml", &text, decoded),
+                Some(generic_view::Action::Plugins {
+                    kind,
+                    namespace,
+                    name,
+                }) => self.ask_plugins(&kind, namespace, name),
+                Some(generic_view::Action::History(of)) => {
+                    let history = history::History::open(rt, client, of);
+                    self.stack.push(View::History(Box::new(history)));
+                }
                 Some(generic_view::Action::Suspend(key)) => {
                     if let Some(g) = views::generic(&self.stack)
                         && let Some(cj) = find_in(g.store(), &key)
@@ -5135,6 +5770,17 @@ impl<'a> App<'a> {
                         }
                     }
                 }
+                Some(generic_view::Action::Flux(key, op)) => {
+                    let real = key.rsplit('/').next().unwrap_or(&key).to_string();
+                    if let Some(g) = views::generic(&self.stack)
+                        && let Some(object) = find_in(g.store(), &key)
+                    {
+                        let api = g.api_for(&key);
+                        let label = format!("flux {real}");
+                        let work = flux::run(api, real, op, (*object).clone());
+                        spawn_op(rt, tx, self.activity, label, work);
+                    }
+                }
                 Some(generic_view::Action::Delete(names)) => {
                     self.modal = Some(Modal::Delete {
                         names,
@@ -5156,6 +5802,8 @@ impl<'a> App<'a> {
         let mut forward_target: Option<String> = None;
         let mut shell_target: Option<(String, Option<String>)> = None; // (pod, this container)
         let mut quit = false;
+        let mut debug_target: Option<(String, Option<String>)> = None; // (pod, this container)
+        let mut plugin_target: Option<String> = None; // the highlighted row's key
         let mut open_dashboard = false;
         let mut open_yaml: Option<YamlView> = None;
         let Some(View::Listing(level)) = self.stack.last_mut() else {
@@ -5176,6 +5824,13 @@ impl<'a> App<'a> {
                 }
                 KeyCode::Char('s') if ctrl => {
                     shell_target = level
+                        .viewing
+                        .clone()
+                        .zip(level.cview.clone())
+                        .map(|(pod, (c, _))| (pod, Some(c)));
+                }
+                KeyCode::Char('D') => {
+                    debug_target = level
                         .viewing
                         .clone()
                         .zip(level.cview.clone())
@@ -5241,6 +5896,10 @@ impl<'a> App<'a> {
                     logs_target = level.viewing.clone().map(|p| (p, None))
                 }
                 KeyCode::Char('f') if ctrl && in_pods => forward_target = level.viewing.clone(),
+                KeyCode::Char('D') if in_pods => {
+                    debug_target = level.viewing.clone().map(|p| (p, None));
+                }
+                KeyCode::Char('!') => plugin_target = level.viewing.clone(),
                 KeyCode::Char('y') => yaml_target = level.viewing.clone(),
                 _ => {}
             }
@@ -5293,6 +5952,10 @@ impl<'a> App<'a> {
                     });
                 }
                 KeyCode::Char('f') if ctrl && in_pods => forward_target = selected.clone(),
+                KeyCode::Char('D') if in_pods => {
+                    debug_target = selected.clone().map(|p| (p, None));
+                }
+                KeyCode::Char('!') => plugin_target = selected.clone(),
                 KeyCode::Char('s') if ctrl && in_pods => {
                     shell_target = selected.clone().map(|p| (p, None));
                 }
@@ -5352,6 +6015,20 @@ impl<'a> App<'a> {
         }
 
         self.stack.extend(open_yaml.map(View::Yaml));
+        if let Some((pod, container)) = debug_target {
+            self.ask_debug(pod, container);
+        }
+        if let Some(key) = plugin_target {
+            match views::pods(&self.stack) {
+                Some(pods) => {
+                    if let Some(pod) = find_in(&pods.store, &key) {
+                        let (ns, name) = (pod.namespace().unwrap_or_default(), pod.name_any());
+                        self.ask_plugins("pods", ns, name);
+                    }
+                }
+                None => self.ask_plugins("namespaces", String::new(), key),
+            }
+        }
         if quit {
             return self.quit();
         }
@@ -5487,6 +6164,16 @@ fn run_app(
             None => {}
             Some(Flow::Exit(exit)) => return Ok(exit),
             Some(Flow::Shell { pod, container }) => app.shell(terminal, &pod, &container),
+            Some(Flow::Debug {
+                pod,
+                container,
+                image,
+            }) => app.debug(terminal, &pod, &container, &image),
+            Some(Flow::Plugin(argv)) => {
+                if let Err(e) = config::run(terminal, &argv) {
+                    app.message = format!("plugin failed: {e}");
+                }
+            }
             Some(Flow::Edit(target, name)) => app.edit(terminal, target, &name),
         }
     }
@@ -5503,6 +6190,26 @@ impl App<'_> {
             container,
             &mut self.message,
         );
+    }
+
+    fn debug(&mut self, terminal: &mut DefaultTerminal, key: &str, container: &str, image: &str) {
+        // the popup is not opened in read-only mode; this is the second lock on the same door
+        if readonly() {
+            return;
+        }
+        let Some(pod) = views::pods(&self.stack).and_then(|p| find_in(&p.store, key)) else {
+            return;
+        };
+        let context = &self.info.context;
+        let target = shell::Target {
+            context: (context != NO_CONTEXT).then_some(context),
+            namespace: &pod.namespace().unwrap_or_default(),
+            pod: &pod.name_any(),
+            container,
+        };
+        if let Err(e) = shell::debug(terminal, &target, image) {
+            self.message = format!("debug failed: {e}");
+        }
     }
 
     fn edit(&mut self, terminal: &mut DefaultTerminal, target: EditTarget, name: &str) {
@@ -5700,6 +6407,7 @@ mod tests {
     fn node_list_shows_gauges_roles_and_addresses() {
         use ratatui::{Terminal, backend::TestBackend};
         let item = Item {
+            selectable: Default::default(),
             forwarded: false,
             name: "n1".into(),
             status: "Ready".into(),
@@ -5790,6 +6498,7 @@ mod tests {
     fn workload_list_uses_the_kind_specific_columns() {
         use ratatui::{Terminal, backend::TestBackend};
         let item = Item {
+            selectable: Default::default(),
             forwarded: false,
             name: "web".into(),
             status: "Available".into(),
@@ -5844,6 +6553,7 @@ mod tests {
     fn status_column_is_hidden_when_no_row_has_one() {
         use ratatui::{Terminal, backend::TestBackend};
         let item = |status: &str| Item {
+            selectable: Default::default(),
             forwarded: false,
             name: "cm".into(),
             status: status.into(),
@@ -5921,6 +6631,7 @@ mod tests {
     #[test]
     fn search_covers_columns_but_ranks_name_hits_first() {
         let item = |name: &str, status: &str, extra: &str| Item {
+            selectable: Default::default(),
             forwarded: false,
             name: name.into(),
             status: status.into(),
@@ -6020,6 +6731,7 @@ mod tests {
 
     fn item(name: &str, status: &str, created: i64) -> Item {
         Item {
+            selectable: Default::default(),
             name: name.into(),
             forwarded: false,
             status: status.into(),
@@ -6182,7 +6894,7 @@ mod tests {
             },
         );
         let done = rx.try_recv().unwrap();
-        READONLY.store(false, std::sync::atomic::Ordering::Relaxed);
+        set_readonly(false);
         assert!(done.message.unwrap().contains("read-only mode"));
         assert!(
             activity.status(0).is_none(),
