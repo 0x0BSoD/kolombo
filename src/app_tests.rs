@@ -215,9 +215,13 @@ fn with_app(forbid_deployments: bool, test: impl FnOnce(&mut Harness)) {
         String::new(),
         &catalog,
     );
+    let mut app = app;
+    static HARNESSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let number = HARNESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let saved = std::env::temp_dir().join(format!("kolombo-app-{}-{number}", std::process::id()));
+    app.save_dir = Some(saved);
     let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
     term.clear().unwrap();
-    let mut app = app;
     let snap = app.tick();
     let mut harness = Harness {
         app,
@@ -733,5 +737,28 @@ fn rolling_back_asks_and_then_replaces_the_deployment() {
         let (method, _, body) = &sent[0];
         assert_eq!(method, "PUT");
         assert!(body.contains("web:1"), "{body}");
+    });
+}
+
+#[test]
+fn ctrl_s_saves_yaml_and_logs_but_not_while_searching() {
+    with_app(false, |h| {
+        let dir = h.app.save_dir.clone().unwrap();
+        let files = || std::fs::read_dir(&dir).map_or(0, |d| d.count());
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Char('y'));
+        assert!(h.ctrl('s').is_none());
+        assert!(h.snap.status.starts_with("saved to "), "{}", h.snap.status);
+        h.key(KeyCode::Esc);
+        h.key(KeyCode::Char('l'));
+        h.key(KeyCode::Char('/'));
+        h.ctrl('s');
+        assert_eq!(files(), 1, "typing a search");
+        h.key(KeyCode::Esc);
+        h.ctrl('s');
+        assert_eq!(files(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     });
 }

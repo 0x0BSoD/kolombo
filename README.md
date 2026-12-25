@@ -127,9 +127,10 @@ Log view: `1` `2` `3` show the last 1, 5 or 15 minutes, `0` shows everything (up
 container names, `h` `l` pan sideways when not wrapping. `/` searches (ASCII case ignored) and shows only
 matching lines, `m` switches between matches and all lines, `n` `N` jump between matches, `Esc` clears.
 `p` switches to the previous instance of each container and back; time ranges do not apply there.
+`Ctrl+s` saves the lines held (only the matches while only they are shown) to a file.
 
 YAML view: `Space` folds, `s` shows service fields (managed fields, UID and so on), `v` starts a
-selection, `y` copies the selection or line, `Y` copies everything.
+selection, `y` copies the selection or line, `Y` copies everything, `Ctrl+s` saves it to a file.
 
 ## State file
 
@@ -163,6 +164,8 @@ Missing fields fall back to defaults and a damaged file is ignored, so it is saf
 - A type without a view of its own shows the server's printer columns, as `kubectl get` does. They
   are fetched as a second list: at most every 5 seconds after objects change, else once a minute. If the server
   does not send them, the list shows name, a guessed status, age and labels.
+- Saved files go to `~/.config/kolombo/saved/`, readable only by you. Logs and decoded Secrets saved
+  there can hold secrets; delete them when you are done.
 - A kept edit file is mode `0600` in the temp directory. After a failed Secret edit it holds the secret; delete
   it when you are done.
 - A drain or other change keeps running when you switch context, and stops half done if you quit.

@@ -52,6 +52,11 @@ pub enum Action {
         labels: String,
         title: String,
     }, // `l` on a workload or service: merged logs of its pods
+    Save {
+        name: String,
+        text: String,
+        decoded: bool,
+    }, // `Ctrl+s` in the YAML pane
     History(crate::history::Workload), // `H`: revisions of a workload
     Tree(crate::tree_view::Source),    // Enter on an Argo CD Application: its resource tree
     Open {
@@ -652,6 +657,17 @@ impl GenericView {
             match y.handle_key(key) {
                 Some(Outcome::Close) => self.yaml = None,
                 Some(Outcome::Copy(t)) => return Some(Action::Copy(t)),
+                Some(Outcome::Save {
+                    name,
+                    text,
+                    decoded,
+                }) => {
+                    return Some(Action::Save {
+                        name,
+                        text,
+                        decoded,
+                    });
+                }
                 None => {}
             }
             return None;

@@ -24,6 +24,7 @@ mod panes;
 mod port_forward;
 mod resources;
 mod sanitize;
+mod save;
 mod selector;
 mod shell;
 mod spinner;
@@ -989,6 +990,7 @@ const CONTAINER_HINTS: Hints = &[
     ("Esc", "back"),
 ];
 const LOG_HINTS: Hints = &[
+    ("^s", "save"),
     ("/", "search"),
     ("n/N", "next/prev match"),
     ("m", "matches only"),
@@ -1322,6 +1324,7 @@ const GENERIC_DETAILS_HINTS: Hints = &[
     ("Esc", "back"),
 ];
 const SECRET_YAML_HINTS: Hints = &[
+    ("^s", "save"),
     ("x", "decode"),
     ("j/k", "move"),
     ("Space", "fold"),
@@ -1332,6 +1335,7 @@ const SECRET_YAML_HINTS: Hints = &[
     ("Esc", "back"),
 ];
 const YAML_HINTS: Hints = &[
+    ("^s", "save"),
     ("j/k", "move"),
     ("g/G", "top/bottom"),
     ("^d/^u", "page"),
@@ -3697,6 +3701,7 @@ struct App<'a> {
     state: state::State,
     saved: state::State, // what the file holds right now
     switching: Option<Switching>,
+    save_dir: Option<std::path::PathBuf>, // where `Ctrl+s` writes
 }
 
 impl<'a> App<'a> {
@@ -3757,6 +3762,7 @@ impl<'a> App<'a> {
             saved: state.clone(),
             state,
             switching: None,
+            save_dir: save::dir(),
         };
         app.reopen();
         app
@@ -3872,6 +3878,22 @@ impl<'a> App<'a> {
                 None
             }
         }
+    }
+
+    /// Write logs or YAML to a file and say where.
+    fn save(&mut self, name: &str, extension: &str, text: &str, decoded: bool) {
+        let written = match &self.save_dir {
+            Some(dir) => save::write(dir, name, extension, text),
+            None => Err(std::io::Error::other("no home directory")),
+        };
+        self.message = match written {
+            Ok(path) if decoded => format!(
+                "saved to {} - it holds the decoded secret values",
+                path.display()
+            ),
+            Ok(path) => format!("saved to {}", path.display()),
+            Err(e) => format!("save failed: {e}"),
+        };
     }
 
     /// Open the `:` popup.
@@ -5016,11 +5038,21 @@ impl<'a> App<'a> {
                             Err(e) => format!("copy failed: {e:#}"),
                         };
                     }
+                    Some(Outcome::Save {
+                        name,
+                        text,
+                        decoded,
+                    }) => self.save(&name, "yaml", &text, decoded),
                     None => {}
                 }
                 return None;
             }
             Some(View::Logs(l)) => {
+                if ctrl && key.code == KeyCode::Char('s') && !l.typing() {
+                    let (name, text) = (l.title().to_string(), l.text());
+                    self.save(&name, "log", &text, false);
+                    return None;
+                }
                 if l.handle_key(key) {
                     views::truncate(&mut self.stack, self.activity, below);
                 }
@@ -5231,6 +5263,11 @@ impl<'a> App<'a> {
                 Some(generic_view::Action::Trigger(key)) => {
                     self.modal = Some(Modal::Trigger { key, yes: false });
                 }
+                Some(generic_view::Action::Save {
+                    name,
+                    text,
+                    decoded,
+                }) => self.save(&name, "yaml", &text, decoded),
                 Some(generic_view::Action::History(of)) => {
                     let history = history::History::open(rt, client, of);
                     self.stack.push(View::History(Box::new(history)));
