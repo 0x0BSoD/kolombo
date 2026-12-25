@@ -151,29 +151,44 @@ pub async fn rollback(client: Client, of: Workload, to: Revision) -> String {
     }
 }
 
+fn dynamic(client: &Client, ns: &str, kind: &str, plural: &str) -> Api<DynamicObject> {
+    let gvk = GroupVersionKind::gvk("apps", "v1", kind);
+    let resource = ApiResource::from_gvk_with_plural(&gvk, plural);
+    Api::namespaced_with(client.clone(), ns, &resource)
+}
+
 /// False when there was nothing to change.
 async fn undo(client: &Client, of: &Workload, to: &Revision) -> Result<bool, String> {
     let (ns, name) = (of.namespace.as_str(), of.name.as_str());
     let failed = |e: kube::Error| tidy_error(&e.to_string());
     if of.kind == Kind::Deployment {
-        let sets: Api<ReplicaSet> = Api::namespaced(client.clone(), ns);
+        // Untyped: what our API types do not know must survive the round trip.
+        let sets = dynamic(client, ns, "ReplicaSet", "replicasets");
         let set = sets.get(&to.object).await.map_err(failed)?;
-        let mut template = set.spec.template.ok_or("that revision has no template")?;
-        if let Some(labels) = template.metadata.as_mut().and_then(|m| m.labels.as_mut()) {
+        let mut template = set.data["spec"]["template"].clone();
+        if !template.is_object() {
+            return Err("that revision has no template".into());
+        }
+        if let Some(labels) = template["metadata"]["labels"].as_object_mut() {
             labels.remove(HASH);
         }
-        let api: Api<Deployment> = Api::namespaced(client.clone(), ns);
+        let api = dynamic(client, ns, "Deployment", "deployments");
         let mut live = api.get(name).await.map_err(failed)?;
-        let spec = &mut live.spec;
-        if spec.paused == Some(true) {
+        if live.data["spec"]["paused"] == true {
             return Err("it is paused; resume it first".into());
         }
-        if spec.template == template {
+        if live.data["spec"]["template"] == template {
             return Ok(false);
         }
         // Replaced whole: a merge patch would keep what was added since. The resourceVersion
         // that came with `live` makes the server refuse if somebody else changed it meanwhile.
-        spec.template = template;
+        live.data["spec"]["template"] = template;
+        // the cause belongs to the revision, or history would blame this one on the last change
+        let annotations = live.metadata.annotations.get_or_insert_default();
+        match annotation(&set.metadata, CHANGE_CAUSE) {
+            Some(cause) => annotations.insert(CHANGE_CAUSE.into(), cause.into()),
+            None => annotations.remove(CHANGE_CAUSE),
+        };
         api.replace(name, &PostParams::default(), &live)
             .await
             .map_err(failed)?;
@@ -318,13 +333,14 @@ mod tests {
 
     const OLD: &str = r#"{"metadata": {"name": "web-1"}, "spec": {"selector": {}, "template": {
         "metadata": {"labels": {"app": "web", "pod-template-hash": "abc"}},
-        "spec": {"containers": [{"name": "c", "image": "web:1"}]}}}}"#;
+        "spec": {"containers": [{"name": "c", "image": "web:1"}], "fieldFromTheFuture": 1}}}}"#;
 
     fn live(paused: bool) -> String {
         format!(
             r#"{{"apiVersion": "apps/v1", "kind": "Deployment",
-            "metadata": {{"name": "web", "namespace": "apps", "resourceVersion": "7"}},
-            "spec": {{"paused": {paused}, "selector": {{}}, "template": {{
+            "metadata": {{"name": "web", "namespace": "apps", "resourceVersion": "7",
+                "annotations": {{"kubernetes.io/change-cause": "the bad release"}}}},
+            "spec": {{"paused": {paused}, "newSpecField": 2, "selector": {{}}, "template": {{
                 "metadata": {{"labels": {{"app": "web", "added-later": "yes"}}}},
                 "spec": {{"containers": [{{"name": "c", "image": "web:2"}}]}}}}}}}}"#
         )
@@ -401,5 +417,68 @@ mod tests {
         let (method, body) = &sent[0];
         assert_eq!(method, "PATCH");
         assert!(body.contains("\"$patch\":\"replace\""), "{body}");
+    }
+
+    fn loaded(kind: Kind, object: &'static str, held: Vec<String>) -> Vec<(i64, bool)> {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let client = crate::fake::client(move |uri: &str| {
+                let path = uri.split('?').next().unwrap_or(uri);
+                if path.ends_with("/web") {
+                    return Some((200, object.into()));
+                }
+                let items: Vec<&str> = held.iter().map(String::as_str).collect();
+                Some(crate::fake::list("Held", &items))
+            });
+            let of = Workload {
+                kind,
+                namespace: "apps".into(),
+                name: "web".into(),
+            };
+            let found = load(&client, &of).await.unwrap();
+            found.iter().map(|r| (r.number, r.current)).collect()
+        })
+    }
+
+    fn owner(uid: &str) -> String {
+        format!(
+            r#""ownerReferences": [{{"apiVersion": "apps/v1", "kind": "X", "name": "web", "uid": "{uid}"}}]"#
+        )
+    }
+
+    #[test]
+    fn revisions_are_those_the_workload_owns_newest_first() {
+        let set = |number: i64, uid: &str| {
+            format!(
+                r#"{{"metadata": {{"name": "web-{number}", "annotations": {{"{REVISION}": "{number}"}}, {}}},
+                "spec": {{"selector": {{}}, "template": {{}}}}}}"#,
+                owner(uid)
+            )
+        };
+        let found = loaded(
+            Kind::Deployment,
+            r#"{"metadata": {"name": "web", "uid": "mine"}, "spec": {"selector": {}, "template": {}}}"#,
+            vec![set(2, "mine"), set(9, "an-older-web"), set(3, "mine")],
+        );
+        assert_eq!(found, [(3, true), (2, false)]);
+
+        let revision = |number: i64| {
+            format!(
+                r#"{{"metadata": {{"name": "web-{number}", {}}}, "revision": {number}, "data": {{}}}}"#,
+                owner("mine")
+            )
+        };
+        let found = loaded(
+            Kind::StatefulSet,
+            r#"{"metadata": {"name": "web", "uid": "mine"},
+            "spec": {"selector": {}, "serviceName": "s", "template": {}},
+            "status": {"replicas": 1, "updateRevision": "web-1"}}"#,
+            vec![revision(1), revision(2)],
+        );
+        assert_eq!(
+            found,
+            [(2, false), (1, true)],
+            "the set says which one it runs"
+        );
     }
 }

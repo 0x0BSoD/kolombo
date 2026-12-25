@@ -4,7 +4,7 @@ use super::*;
 use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyEvent};
 
 const POD: &str = r#"{"metadata": {"name": "web-1", "namespace": "apps", "labels": {"app": "web"}}, "spec": {"containers": [{"name": "c"}]}, "status": {"phase": "Running"}}"#;
-const DEPLOYMENT: &str = r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "apps"}, "spec": {"selector": {"matchLabels": {"app": "web"}}}, "status": {"conditions": [{"type": "Available", "status": "False", "reason": "MinimumReplicasUnavailable", "message": "not enough replicas"}]}}"#;
+const DEPLOYMENT: &str = r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "apps", "uid": "dep"}, "spec": {"template": {"spec": {"containers": [{"name": "c", "image": "web:2"}]}}, "selector": {"matchLabels": {"app": "web"}}}, "status": {"conditions": [{"type": "Available", "status": "False", "reason": "MinimumReplicasUnavailable", "message": "not enough replicas"}]}}"#;
 const EVENT: &str = r#"{"metadata": {"name": "web.1", "namespace": "apps"}, "involvedObject": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}, "type": "Warning", "reason": "FailedCreate", "message": "quota exceeded"}"#;
 
 const WIDGET: &str = r#"{"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {"name": "gear", "namespace": "apps"}}"#;
@@ -14,6 +14,9 @@ const FAILED_JOB: &str = r#"{"apiVersion": "batch/v1", "kind": "Job", "metadata"
 
 const SERVICE: &str = r#"{"apiVersion": "v1", "kind": "Service", "metadata": {"name": "front", "namespace": "apps"}, "spec": {"selector": {"app": "web"}}}"#;
 const INGRESS: &str = r#"{"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": {"name": "edge", "namespace": "apps"}, "spec": {"defaultBackend": {"service": {"name": "gone"}}, "rules": [{"http": {"paths": [{"backend": {"service": {"name": "front"}}}]}}]}}"#;
+
+const OLD_SET: &str = r#"{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "web-1", "namespace": "apps", "annotations": {"deployment.kubernetes.io/revision": "1"}, "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web", "uid": "dep"}]}, "spec": {"selector": {}, "template": {"spec": {"containers": [{"name": "c", "image": "web:1"}]}}}}"#;
+const NEW_SET: &str = r#"{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "web-2", "namespace": "apps", "annotations": {"deployment.kubernetes.io/revision": "2"}, "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web", "uid": "dep"}]}, "spec": {"selector": {}, "template": {}}}"#;
 
 /// Namespaces, one pod, one deployment and enough discovery for `:`. Deletes never answer.
 fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)> {
@@ -62,7 +65,11 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
             "/apis/networking.k8s.io/v1/namespaces/apps/ingresses/edge" => {
                 Some((200, INGRESS.into()))
             }
-            p if p.ends_with("/replicasets") => Some(crate::fake::list("ReplicaSet", &[])),
+            p if p.ends_with("/replicasets") => {
+                Some(crate::fake::list("ReplicaSet", &[OLD_SET, NEW_SET]))
+            }
+            p if p.ends_with("/replicasets/web-1") => Some((200, OLD_SET.into())),
+            p if p.ends_with("/deployments/web") => Some((200, DEPLOYMENT.into())),
             p if p.ends_with("/statefulsets") || p.ends_with("/daemonsets") => {
                 Some(crate::fake::list("StatefulSet", &[]))
             }
@@ -97,7 +104,11 @@ struct Harness<'a> {
     app: App<'a>,
     term: Terminal<TestBackend>,
     snap: Snapshot,
+    sent: Sent,
 }
+
+/// Every request that was not a read: method, URI and body.
+type Sent = Arc<Mutex<Vec<(String, String, String)>>>;
 
 impl Harness<'_> {
     fn frame(&mut self) {
@@ -168,7 +179,15 @@ fn with_app(forbid_deployments: bool, test: impl FnOnce(&mut Harness)) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _enter = runtime.enter();
     let rt = runtime.handle().clone();
-    let client = crate::fake::client(cluster(forbid_deployments));
+    let sent: Sent = Arc::default();
+    let (seen, mut answer) = (sent.clone(), cluster(forbid_deployments));
+    let client = crate::fake::recording(move |method, uri, body| {
+        if method != "GET" {
+            let request = (method.to_string(), uri.to_string(), body.to_string());
+            seen.lock().unwrap().push(request);
+        }
+        answer(uri)
+    });
     let api: Api<Namespace> = Api::all(client.clone());
     let (store, writer) = reflector::store();
     let mut ns_watch = watch::spawn(&rt, api.clone(), watcher::Config::default(), writer);
@@ -200,7 +219,12 @@ fn with_app(forbid_deployments: bool, test: impl FnOnce(&mut Harness)) {
     term.clear().unwrap();
     let mut app = app;
     let snap = app.tick();
-    let mut harness = Harness { app, term, snap };
+    let mut harness = Harness {
+        app,
+        term,
+        snap,
+        sent,
+    };
     harness.frame();
     test(&mut harness);
 }
@@ -664,5 +688,50 @@ fn h_opens_the_history_of_a_deployment() {
         assert!(h.app.modal.is_none());
         h.key(KeyCode::Esc);
         assert!(h.crumbs().ends_with("deployments"), "{}", h.crumbs());
+    });
+}
+
+#[test]
+fn rolling_back_asks_and_then_replaces_the_deployment() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("deploy");
+        h.row("web");
+        h.key(KeyCode::Char('d'));
+        h.key(KeyCode::Char('H'));
+        assert!(
+            h.crumbs().ends_with("deployments > web > History"),
+            "{}",
+            h.crumbs()
+        );
+        for _ in 0..300 {
+            h.frame();
+            if h.screen().contains("web:1") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.key(KeyCode::Char('j'));
+        h.key(KeyCode::Enter);
+        assert!(
+            h.screen().contains("apps/web back to revision 1"),
+            "{}",
+            h.screen()
+        );
+        assert!(
+            h.sent.lock().unwrap().is_empty(),
+            "nothing before the answer"
+        );
+        h.key(KeyCode::Char('y'));
+        for _ in 0..300 {
+            if !h.sent.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = h.sent.lock().unwrap();
+        let (method, _, body) = &sent[0];
+        assert_eq!(method, "PUT");
+        assert!(body.contains("web:1"), "{body}");
     });
 }

@@ -160,6 +160,12 @@ pub fn crumbs(stack: &[View]) -> Vec<String> {
         over => {
             let mut path = match below.last() {
                 Some(View::Listing(l)) => list_crumbs(l),
+                // without the details it may have been opened from
+                Some(View::Generic(g)) => {
+                    let mut path = vec!["Namespaces".into()];
+                    path.extend(g.base_crumbs());
+                    path
+                }
                 _ => crumbs(below),
             };
             match over {

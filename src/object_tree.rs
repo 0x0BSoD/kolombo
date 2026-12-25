@@ -64,9 +64,13 @@ pub async fn build(
                     .map(rs_node)
             };
             let mut root = match kind {
-                "ReplicaSet" => {
-                    replica_set().unwrap_or_else(|| node(kind, name, ns, "Missing", String::new()))
-                }
+                "ReplicaSet" => replica_set().unwrap_or_else(|| {
+                    if world.unlisted.contains(kind) {
+                        node(kind, name, ns, "Unknown", "cannot list".into())
+                    } else {
+                        node(kind, name, ns, "Missing", String::new())
+                    }
+                }),
                 _ => {
                     let (status, note) = live(&world, kind, ns, name).unwrap_or_default();
                     node(kind, name, ns, &status, note)

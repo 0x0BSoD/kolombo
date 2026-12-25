@@ -8,9 +8,9 @@ use crate::{
     GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS, HOP_HINTS_NS, Hints,
     INGRESS_HINTS, INGRESS_HINTS_NS, Item, ListKind, ListView, MetricsState, NODE_DETAILS_HINTS,
     NODE_HINTS, PodFilter, ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS, SCALE_HINTS_NS,
-    SECRET_YAML_HINTS, SERVICE_HINTS, SERVICE_HINTS_NS, WORKLOAD_HINTS, WORKLOAD_HINTS_NS,
-    YAML_HINTS, created_secs, created_text, field, labels_of, render_details, render_list,
-    status_span, visible_items, watch,
+    SCALE_ONLY_HINTS, SCALE_ONLY_HINTS_NS, SECRET_YAML_HINTS, SERVICE_HINTS, SERVICE_HINTS_NS,
+    WORKLOAD_HINTS, WORKLOAD_HINTS_NS, YAML_HINTS, created_secs, created_text, field, labels_of,
+    render_details, render_list, status_span, visible_items, watch,
     yaml_view::{Outcome, YamlView},
 };
 use crate::{
@@ -388,7 +388,7 @@ impl GenericView {
     }
 
     /// Where this list sits: the path that led here, or its namespace, then the type.
-    fn base_crumbs(&self) -> Vec<String> {
+    pub(crate) fn base_crumbs(&self) -> Vec<String> {
         let mut c = match &self.filter {
             Some(f) => f.crumbs.clone(),
             None => self.scope.iter().cloned().collect(),
@@ -448,7 +448,8 @@ impl GenericView {
         matches!(
             panes::kind_of(&self.info),
             Some(
-                Deployment
+                ReplicationController
+                    | Deployment
                     | StatefulSet
                     | DaemonSet
                     | ReplicaSet
@@ -497,6 +498,12 @@ impl GenericView {
             NODE_HINTS
         } else if self.is_argo_app() {
             if ns { ARGO_HINTS_NS } else { ARGO_HINTS }
+        } else if self.scalable() && !self.restartable() {
+            if ns {
+                SCALE_ONLY_HINTS_NS
+            } else {
+                SCALE_ONLY_HINTS
+            }
         } else if self.scalable() || self.restartable() {
             if ns { SCALE_HINTS_NS } else { SCALE_HINTS }
         } else if self.is_cronjob() {
