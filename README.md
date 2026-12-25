@@ -79,6 +79,8 @@ Run the tests with `cargo test`.
 Options: `-n NAMESPACE` starts in a namespace, a resource name or alias starts on that list, and
 `--readonly` refuses every action that changes the cluster (delete, create, scale, restart, edit,
 cordon, drain, shell). The header shows a `READ-ONLY` badge. Port forwards still work.
+`--debug` prints the connection steps (context, server, auth plugin, server version) to stderr before
+the UI opens; if startup hangs, the last line shows where.
 
 ## Keys
 

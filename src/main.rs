@@ -1737,12 +1737,33 @@ async fn main() -> anyhow::Result<()> {
     let state_path = state::default_path();
     let (mut state, mut notice) = state::State::load(state_path.as_deref());
     let (namespace, resource) = parse_args(std::env::args().skip(1))?;
+    debug(|| format!("kolombo {}", env!("CARGO_PKG_VERSION")));
+    if DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
+        debug_kubeconfig();
+    }
     let mut session = connect(None).await?;
+    if DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
+        debug(|| "requesting server version (10s limit)".into());
+        let probe = session.client.apiserver_version();
+        match tokio::time::timeout(Duration::from_secs(10), probe).await {
+            Ok(Ok(v)) => debug(|| format!("server version: {}", v.git_version)),
+            Ok(Err(e)) => {
+                let e = anyhow::Error::from(e);
+                debug(|| format!("server version failed: {e:#}"));
+            }
+            Err(_) => debug(|| "server version: no answer in 10s".into()),
+        }
+    }
     if let Some(ns) = namespace {
         state.namespace = Some(ns);
     }
     if let Some(query) = resource {
+        debug(|| "discovering resource types".into());
         let mut types = resources::discover(&session.client).await;
+        debug(|| match types.len() {
+            0 => "discovery failed, using the built-in list".into(),
+            n => format!("discovered {n} resource types"),
+        });
         if types.is_empty() {
             types = resources::builtin(); // discovery failed; `po`, `ns` and friends still work
         }
@@ -1757,6 +1778,9 @@ async fn main() -> anyhow::Result<()> {
         };
         state.resource = info;
     }
+    debug(|| "starting the UI".into());
+    // Printing over the TUI would corrupt it, and context switches call `connect` again.
+    DEBUG.store(false, std::sync::atomic::Ordering::Relaxed);
     let rt = tokio::runtime::Handle::current();
     // run() enters raw mode + alternate screen (fullscreen) and restores on exit/panic.
     // The TUI loop is blocking, so it runs on a blocking thread; there it may call rt.block_on.
@@ -1820,7 +1844,6 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `[-n|--namespace NAME] [RESOURCE]`
 /// Set by `--readonly`: every action that changes the cluster is refused.
 static READONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1828,6 +1851,44 @@ fn readonly() -> bool {
     READONLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Set by `--debug`: startup steps go to stderr. Cleared before the TUI takes the terminal.
+static DEBUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn debug(text: impl FnOnce() -> String) {
+    static START: OnceLock<Instant> = OnceLock::new();
+    if DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
+        let start = START.get_or_init(Instant::now);
+        eprintln!("[{:8.3}s] {}", start.elapsed().as_secs_f64(), text());
+    }
+}
+
+/// What the current context points at. Never prints exec args, env or tokens.
+fn debug_kubeconfig() {
+    let config = match kube::config::Kubeconfig::read() {
+        Ok(c) => c,
+        Err(e) => return debug(|| format!("kubeconfig: {e}")),
+    };
+    let current = config.current_context.as_deref().unwrap_or(NO_CONTEXT);
+    debug(|| format!("context: {current}"));
+    let context = config
+        .contexts
+        .iter()
+        .find(|c| c.name == current)
+        .and_then(|c| c.context.as_ref());
+    let user = context.and_then(|c| c.user.as_deref());
+    let exec = config
+        .auth_infos
+        .iter()
+        .find(|a| Some(a.name.as_str()) == user)
+        .and_then(|a| a.auth_info.as_ref())
+        .and_then(|a| a.exec.as_ref())
+        .and_then(|e| e.command.as_deref());
+    if let Some(command) = exec {
+        debug(|| format!("auth: exec plugin `{command}` (it may wait for a login)"));
+    }
+}
+
+/// `[--readonly] [--debug] [-n|--namespace NAME] [RESOURCE]`
 fn parse_args(
     args: impl Iterator<Item = String>,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
@@ -1843,13 +1904,15 @@ fn parse_args(
             namespace = Some(v.to_string());
         } else if a == "--readonly" || a == "--read-only" {
             READONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if a == "--debug" {
+            DEBUG.store(true, std::sync::atomic::Ordering::Relaxed);
         } else if a.starts_with('-') {
             anyhow::bail!(
-                "unknown option: {a}\nusage: kolombo [--readonly] [-n NAMESPACE] [RESOURCE]"
+                "unknown option: {a}\nusage: kolombo [--readonly] [--debug] [-n NAMESPACE] [RESOURCE]"
             );
         } else if resource.replace(a).is_some() {
             anyhow::bail!(
-                "only one resource argument is allowed\nusage: kolombo [--readonly] [-n NAMESPACE] [RESOURCE]"
+                "only one resource argument is allowed\nusage: kolombo [--readonly] [--debug] [-n NAMESPACE] [RESOURCE]"
             );
         }
     }
@@ -1887,7 +1950,17 @@ impl Drop for Session {
 /// Connect to the named kubeconfig context, or to the current one.
 async fn connect(context: Option<&str>) -> anyhow::Result<Session> {
     let (client, name) = match context {
-        None => (Client::try_default().await?, current_context()),
+        None => {
+            debug(|| "reading config".into());
+            let config = kube::Config::infer().await?;
+            debug(|| format!("server: {}", config.cluster_url));
+            debug(|| {
+                "creating client (runs the auth plugin, if any, possibly several times)".into()
+            });
+            let client = Client::try_from(config)?;
+            debug(|| "client created".into());
+            (client, current_context())
+        }
         Some(c) => {
             let options = kube::config::KubeConfigOptions {
                 context: Some(c.to_string()),
@@ -5402,6 +5475,8 @@ mod tests {
             (Some("kube-system"), Some("po"))
         );
         assert!(readonly());
+        assert!(parse_args(["--debug".to_string()].into_iter()).is_ok());
+        assert!(super::DEBUG.load(std::sync::atomic::Ordering::Relaxed));
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
