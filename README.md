@@ -105,7 +105,7 @@ Press `?` in any view for the keys of that view. The main ones:
 | `Ctrl+f` | Port forward a pod or Service |
 | `Ctrl+s` | Shell into a pod or container (`bash`, else `sh`) |
 | `s` `R` | Deployment, StatefulSet, ReplicaSet, ReplicationController: scale; Deployment, StatefulSet, DaemonSet: rolling restart (asks first) |
-| `Ctrl+x` | Switch kubeconfig context without restarting |
+| `Ctrl+x` | Switch kubeconfig context without restarting; the current one stays usable while it connects, `Esc` cancels |
 | `l` | Logs of the pod (in a container view: that container); on a workload or Service: logs of all its pods |
 | `c` `u` `C` | Node: cordon, uncordon, drain (Shift+c opens the options) |
 | `Esc` | Back (namespace list → dashboard, dashboard: quit) |

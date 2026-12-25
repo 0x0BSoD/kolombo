@@ -156,4 +156,55 @@ mod tests {
         assert!(h.error(t).is_some());
         assert!(h.error(t + STALE).is_none());
     }
+
+    async fn until(what: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if what() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out");
+    }
+
+    fn pods(client: kube::Client) -> (Watch, kube::runtime::reflector::Store<Pod>) {
+        let (store, writer) = reflector::store();
+        let rt = tokio::runtime::Handle::current();
+        let watch = spawn(&rt, Api::all(client), Default::default(), writer);
+        (watch, store)
+    }
+
+    #[tokio::test]
+    async fn a_forbidden_list_is_reported_until_a_retry_works() {
+        let mut lists = 0;
+        let (mut watch, store) = pods(crate::fake::client(move |uri| {
+            if uri.contains("watch=true") {
+                return None;
+            }
+            lists += 1;
+            Some(match lists {
+                1 => crate::fake::status(403, "pods is forbidden"),
+                _ => crate::fake::list("Pod", &[]),
+            })
+        }));
+        watch.settled().unwrap().await.unwrap();
+        assert!(!watch.listed());
+        assert!(watch.error().unwrap().contains("pods is forbidden"));
+        until(|| watch.listed()).await;
+        assert!(watch.error().is_none() && store.state().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failing_watch_after_the_list_keeps_the_objects() {
+        let (watch, store) = pods(crate::fake::client(|uri| {
+            Some(if uri.contains("watch=true") {
+                crate::fake::status(500, "watch broke")
+            } else {
+                crate::fake::list("Pod", &[r#"{"metadata": {"name": "a", "namespace": "n"}}"#])
+            })
+        }));
+        until(|| watch.error().is_some()).await;
+        assert!(watch.listed() && watch.error().unwrap().contains("watch broke"));
+        assert_eq!(store.state().len(), 1);
+    }
 }

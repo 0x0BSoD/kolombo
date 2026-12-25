@@ -143,35 +143,62 @@ fn collect(list: APIResourceList, out: &mut Vec<ResourceInfo>) {
     }
 }
 
-/// Core group plus the preferred version of every API group, fetched concurrently.
+/// Everything the cluster serves; a part that fails to answer is left out.
 pub async fn discover(client: &Client) -> Vec<ResourceInfo> {
+    probe(client).await.types
+}
+
+struct Probe {
+    types: Vec<ResourceInfo>,
+    listed: bool,        // the core group and the list of groups both answered
+    failed: Vec<String>, // groups that did not
+}
+
+async fn probe(client: &Client) -> Probe {
     let mut out = Vec::new();
-    if let Ok(core) = client.list_core_api_resources("v1").await {
-        collect(core, &mut out);
+    let mut failed = Vec::new();
+    let mut listed = true;
+    match client.list_core_api_resources("v1").await {
+        Ok(core) => collect(core, &mut out),
+        Err(_) => listed = false,
     }
-    if let Ok(groups) = client.list_api_groups().await {
-        let versions: Vec<String> = groups
-            .groups
-            .into_iter()
-            .filter_map(|g| {
-                g.preferred_version
-                    .or_else(|| g.versions.into_iter().next())
-            })
-            .map(|v| v.group_version)
-            .collect();
-        let lists =
-            futures::future::join_all(versions.iter().map(|v| client.list_api_group_resources(v)))
-                .await;
-        for list in lists.into_iter().flatten() {
-            collect(list, &mut out);
+    match client.list_api_groups().await {
+        Ok(groups) => {
+            let versions: Vec<(String, String)> = groups
+                .groups
+                .into_iter()
+                .filter_map(|g| {
+                    let version = g
+                        .preferred_version
+                        .or_else(|| g.versions.into_iter().next())?;
+                    Some((g.name, version.group_version))
+                })
+                .collect();
+            let lists = futures::future::join_all(
+                versions
+                    .iter()
+                    .map(|(_, v)| client.list_api_group_resources(v)),
+            )
+            .await;
+            for ((group, _), list) in versions.into_iter().zip(lists) {
+                match list {
+                    Ok(list) => collect(list, &mut out),
+                    Err(_) => failed.push(group),
+                }
+            }
         }
+        Err(_) => listed = false,
     }
     if !out.is_empty() {
         out.push(dashboard());
         out.push(helm());
         out.push(port_forwards());
     }
-    out
+    Probe {
+        types: out,
+        listed,
+        failed,
+    }
 }
 
 const REFRESH_AFTER: Duration = Duration::from_secs(60);
@@ -204,6 +231,18 @@ impl Catalog {
         ok
     }
 
+    /// A later answer: ignored when incomplete, and a group that failed keeps what it had.
+    fn update(&self, probe: Probe) {
+        if !probe.listed {
+            return;
+        }
+        let mut types = probe.types;
+        let previous = self.get();
+        let kept = previous.iter().filter(|r| probe.failed.contains(&r.group));
+        types.extend(kept.cloned());
+        self.store(types);
+    }
+
     /// True at most once per `REFRESH_AFTER`, and only after a first answer: until then
     /// `discover_first` is still retrying.
     fn due(&self, now: Instant) -> bool {
@@ -231,7 +270,7 @@ impl Catalog {
     pub fn refresh(self: &Arc<Self>, rt: &tokio::runtime::Handle, client: &Client) {
         if self.due(Instant::now()) {
             let (catalog, client) = (self.clone(), client.clone());
-            rt.spawn(async move { catalog.store(discover(&client).await) });
+            rt.spawn(async move { catalog.update(probe(&client).await) });
         }
     }
 }
@@ -346,5 +385,22 @@ mod tests {
         assert!(catalog.due(now) && !catalog.due(now));
         assert!(catalog.due(now + REFRESH_AFTER));
         assert!(!catalog.store(vec![]) && catalog.get().len() == 1);
+
+        let crd = ResourceInfo {
+            group: "x.io".into(),
+            ..builtin().remove(0)
+        };
+        catalog.store(vec![crd.clone()]);
+        let probe = |listed, failed: &[&str]| Probe {
+            types: builtin().into_iter().take(2).collect(),
+            listed,
+            failed: failed.iter().map(|g| g.to_string()).collect(),
+        };
+        catalog.update(probe(false, &[]));
+        assert_eq!(catalog.get().len(), 1, "half an answer changes nothing");
+        catalog.update(probe(true, &["x.io"]));
+        assert!(catalog.get().contains(&crd) && catalog.get().len() == 3);
+        catalog.update(probe(true, &[]));
+        assert!(!catalog.get().contains(&crd), "a deleted CRD goes");
     }
 }

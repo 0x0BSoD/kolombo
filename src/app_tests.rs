@@ -1,0 +1,346 @@
+//! Key flows through the whole app, against a scripted API server and an off-screen terminal.
+
+use super::*;
+use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyEvent};
+
+const POD: &str = r#"{"metadata": {"name": "web-1", "namespace": "apps", "labels": {"app": "web"}}, "spec": {"containers": [{"name": "c"}]}, "status": {"phase": "Running"}}"#;
+const DEPLOYMENT: &str = r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "apps"}, "spec": {"selector": {"matchLabels": {"app": "web"}}}}"#;
+
+/// Namespaces, one pod, one deployment and enough discovery for `:`. Deletes never answer.
+fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)> {
+    move |uri: &str| {
+        let path = uri.split('?').next().unwrap_or(uri);
+        if uri.contains("watch=true") {
+            return None;
+        }
+        let resources = |group: &str, items: &str| {
+            let body = format!(
+                r#"{{"kind": "APIResourceList", "groupVersion": "{group}", "resources": [{items}]}}"#
+            );
+            Some((200, body))
+        };
+        let resource = |name: &str, kind: &str, short: &str| {
+            format!(
+                r#"{{"name": "{name}", "singularName": "", "namespaced": true, "kind": "{kind}", "verbs": ["list", "watch"], "shortNames": ["{short}"]}}"#
+            )
+        };
+        match path {
+            "/api/v1" => resources("v1", &resource("pods", "Pod", "po")),
+            "/apis" => Some((
+                200,
+                r#"{"kind": "APIGroupList", "groups": [{"name": "apps", "versions": [{"groupVersion": "apps/v1", "version": "v1"}]}]}"#.into(),
+            )),
+            "/apis/apps/v1" => resources("apps/v1", &resource("deployments", "Deployment", "deploy")),
+            "/api/v1/namespaces" => Some(crate::fake::list(
+                "Namespace",
+                &[r#"{"metadata": {"name": "apps"}, "status": {"phase": "Active"}}"#],
+            )),
+            p if p.ends_with("/pods") => Some(crate::fake::list("Pod", &[POD])),
+            p if p.ends_with("/events") => Some(crate::fake::list("Event", &[])),
+            p if p.ends_with("/deployments") && forbid_deployments => {
+                Some(crate::fake::status(403, "deployments is forbidden"))
+            }
+            p if p.ends_with("/deployments") => Some(crate::fake::list("Deployment", &[DEPLOYMENT])),
+            p if p.ends_with("/web-1") => None, // a delete in progress
+            _ => Some(crate::fake::status(404, "not served")),
+        }
+    }
+}
+
+fn highlighted(app: &App, snap: &Snapshot) -> Option<String> {
+    match &app.generic {
+        Some(g) => g.highlighted(),
+        None => snap.selected.clone(),
+    }
+}
+
+struct Harness<'a> {
+    app: App<'a>,
+    term: Terminal<TestBackend>,
+    snap: Snapshot,
+}
+
+impl Harness<'_> {
+    fn frame(&mut self) {
+        self.snap = self.app.tick();
+        let (app, snap) = (&mut self.app, &self.snap);
+        self.term.draw(|f| app.draw(f, snap)).unwrap();
+    }
+
+    /// Draw until `done`, as the real loop does while data arrives.
+    fn until(&mut self, what: &str, done: impl Fn(&App, &Snapshot) -> bool) {
+        for _ in 0..300 {
+            self.frame();
+            if done(&self.app, &self.snap) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}:\n{}", self.screen());
+    }
+
+    /// Wait for the list to show `name` and highlight it.
+    fn row(&mut self, name: &str) {
+        // the highlight, not the store: that can fill after the last frame was drawn
+        self.until(name, |app, s| {
+            highlighted(app, s).is_some_and(|k| k.ends_with(name))
+        });
+    }
+
+    fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Option<Flow> {
+        let flow = self.app.key(KeyEvent::new(code, modifiers), &self.snap);
+        self.frame();
+        flow
+    }
+
+    fn key(&mut self, code: KeyCode) {
+        assert!(self.press(code, KeyModifiers::NONE).is_none());
+    }
+
+    fn ctrl(&mut self, c: char) -> Option<Flow> {
+        self.press(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn text(&mut self, text: &str) {
+        text.chars().for_each(|c| self.key(KeyCode::Char(c)));
+    }
+
+    /// `:name` Enter, once discovery offers the type.
+    fn open(&mut self, name: &str) {
+        self.key(KeyCode::Char(':'));
+        self.text(name);
+        self.until(name, |_, s| !s.res_matches.is_empty());
+        self.key(KeyCode::Enter);
+    }
+
+    fn crumbs(&self) -> String {
+        self.snap.crumbs.join(" > ")
+    }
+
+    fn screen(&self) -> String {
+        let buffer = self.term.backend().buffer();
+        buffer.content().iter().map(|c| c.symbol()).collect()
+    }
+}
+
+/// Run `test` against a fresh app that starts on the namespace list.
+fn with_app(forbid_deployments: bool, test: impl FnOnce(&mut Harness)) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _enter = runtime.enter();
+    let rt = runtime.handle().clone();
+    let client = crate::fake::client(cluster(forbid_deployments));
+    let api: Api<Namespace> = Api::all(client.clone());
+    let (store, writer) = reflector::store();
+    let mut ns_watch = watch::spawn(&rt, api.clone(), watcher::Config::default(), writer);
+    let mut ops = Ops::new();
+    let catalog: Arc<resources::Catalog> = Arc::default();
+    rt.block_on(catalog.discover_first(&client));
+    let info = HeaderInfo {
+        context: "test".into(),
+        version: Arc::new(OnceLock::new()),
+    };
+    let state = state::State {
+        open: state::Level::Namespaces,
+        ..Default::default()
+    };
+    let app = App::new(
+        &store,
+        &mut ns_watch,
+        &mut ops,
+        &api,
+        &client,
+        &rt,
+        &info,
+        state,
+        None,
+        String::new(),
+        &catalog,
+    );
+    let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    term.clear().unwrap();
+    let mut app = app;
+    let snap = app.tick();
+    let mut harness = Harness { app, term, snap };
+    harness.frame();
+    test(&mut harness);
+}
+
+#[test]
+fn enter_drills_down_and_esc_climbs_back_to_the_dashboard() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods");
+        h.key(KeyCode::Char('d'));
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods > web-1 > Details");
+        h.key(KeyCode::Esc);
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Namespaces");
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Dashboard");
+    });
+}
+
+#[test]
+fn a_resource_command_leaves_a_workloads_pods() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("deploy");
+        h.row("web");
+        assert_eq!(h.app.state.resource.name, "deployments");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        assert!(h.app.pods.as_ref().is_some_and(|p| p.filter.is_some()));
+        assert_eq!(
+            h.app.state.resource.name, "deployments",
+            "a detour is not remembered"
+        );
+        h.open("po");
+        assert!(h.app.pods.as_ref().is_some_and(|p| p.filter.is_none()));
+        assert_eq!(h.app.state.resource.name, "pods");
+    });
+}
+
+#[test]
+fn search_text_is_not_taken_as_a_command() {
+    with_app(false, |h| {
+        h.row("apps");
+        for list in ["namespaces", "deploy"] {
+            if list == "deploy" {
+                h.open(list);
+                h.row("web");
+            }
+            h.key(KeyCode::Char('/'));
+            h.key(KeyCode::Char('?'));
+            assert!(h.ctrl('x').is_none());
+            assert!(h.app.modal.is_none(), "{list}: a popup opened while typing");
+            h.key(KeyCode::Esc);
+        }
+    });
+}
+
+#[test]
+fn quitting_asks_while_a_delete_is_running() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        assert!(h.ctrl('d').is_none());
+        h.key(KeyCode::Char('y'));
+        assert!(h.ctrl('c').is_none());
+        assert!(h.screen().contains("deleting web-1"), "{}", h.screen());
+        let flow = h.press(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(matches!(flow, Some(Flow::Exit(Exit::Quit))));
+    });
+}
+
+#[test]
+fn a_forbidden_list_says_so_instead_of_looking_empty() {
+    with_app(true, |h| {
+        h.row("apps");
+        h.open("deploy");
+        h.until("the error", |_, s| s.status.starts_with("watch error"));
+        assert!(h.screen().contains("forbidden"), "{}", h.screen());
+        assert!(!h.screen().contains("nothing here"), "{}", h.screen());
+    });
+}
+
+#[test]
+fn a_context_switch_can_be_cancelled_and_a_failed_one_stays_put() {
+    // no such context: connecting fails on reading the kubeconfig, nothing is contacted
+    const NOWHERE: &str = "kolombo-test-no-such-context";
+    with_app(false, |h| {
+        h.row("apps");
+        h.app.switch_to(NOWHERE.into());
+        h.key(KeyCode::Esc);
+        assert!(h.app.switching.is_none());
+        assert_eq!(h.snap.status, "context switch cancelled");
+        assert_eq!(h.crumbs(), "Namespaces", "Esc only cancelled");
+
+        h.app.switch_to(NOWHERE.into());
+        for _ in 0..300 {
+            assert!(h.app.switched().is_none());
+            if h.app.switching.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.frame();
+        assert!(
+            h.snap.status.starts_with("cannot switch to"),
+            "{}",
+            h.snap.status
+        );
+        h.row("apps");
+    });
+}
+
+#[test]
+fn a_finished_switch_waits_until_nothing_is_open() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.app.switch_to("kolombo-test-no-such-context".into());
+        std::thread::sleep(Duration::from_millis(200));
+        h.key(KeyCode::Char('/'));
+        assert!(h.app.switched().is_none() && h.app.switching.is_some());
+        h.key(KeyCode::Enter);
+        assert!(h.app.switched().is_none() && h.app.switching.is_none());
+    });
+}
+
+#[test]
+fn esc_from_a_workloads_pods_returns_to_the_searched_list() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("deploy");
+        h.row("web");
+        h.key(KeyCode::Char('/'));
+        h.text("we");
+        h.key(KeyCode::Enter);
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Esc);
+        assert_eq!(h.app.generic.as_ref().unwrap().list.query, "we");
+        h.key(KeyCode::Esc); // drops the search
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Namespaces");
+        assert_eq!(h.app.state.open, state::Level::Namespaces);
+    });
+}
+
+#[test]
+fn the_namespace_picker_in_a_workloads_pods_keeps_the_way_back() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("deploy");
+        h.row("web");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        assert!(h.ctrl('n').is_none());
+        h.key(KeyCode::Enter); // all namespaces
+        h.row("apps/web-1");
+        h.key(KeyCode::Esc);
+        h.row("web");
+        assert_eq!(h.app.state.resource.name, "deployments");
+    });
+}
+
+#[test]
+fn overlays_and_commands_return_where_they_should() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        assert_eq!(h.app.state.open, state::Level::Resource);
+        h.open("pf");
+        assert_eq!(h.crumbs(), "Port forwards");
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods");
+        h.open("helm");
+        assert_eq!(h.crumbs(), "Helm releases");
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Dashboard");
+        assert_eq!(h.app.state.open, state::Level::Dashboard);
+    });
+}

@@ -308,6 +308,14 @@ impl GenericView {
         }
     }
 
+    #[cfg(test)]
+    pub fn highlighted(&self) -> Option<String> {
+        let items = self.items();
+        let visible = visible_items(&items, &self.list, &SkimMatcherV2::default());
+        let row = self.list.table.selected()?;
+        visible.get(row).map(|i| i.name.clone())
+    }
+
     pub fn store(&self) -> &Store<DynamicObject> {
         &self.store
     }
