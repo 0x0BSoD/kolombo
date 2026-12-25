@@ -51,13 +51,34 @@ pub fn documents(text: &str) -> Result<Vec<Value>, String> {
     Ok(found)
 }
 
-/// What the server said, without the rest of the response around it.
-fn why(e: kube::Error) -> String {
+/// What the server said, without the rest of the response around it, one entry per line.
+fn why(e: kube::Error) -> Vec<String> {
     let message = match e {
         kube::Error::Api(e) => e.message,
         other => tidy_error(&other.to_string()),
     };
-    sanitize::clean(&message.replace('\n', " "))
+    message.lines().map(sanitize::clean).collect()
+}
+
+fn notes(lines: Vec<String>) -> impl Iterator<Item = Shown> {
+    lines.into_iter().map(|l| (Mark::Note, l))
+}
+
+/// `lines` cut to `width`, so that scrolling counts what is on the screen.
+fn wrap(lines: &[Shown], width: usize) -> Vec<Shown> {
+    let mut out = Vec::new();
+    for (mark, text) in lines {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.is_empty() {
+            out.push((*mark, String::new()));
+        }
+        out.extend(
+            chars
+                .chunks(width.max(1))
+                .map(|c| (*mark, c.iter().collect())),
+        );
+    }
+    out
 }
 
 /// Where one document goes, and how to call it.
@@ -292,14 +313,14 @@ async fn preview(client: &Client, docs: &[Value], default_ns: &str, force: bool)
                     Mark::Head,
                     format!("{}: conflict, others own some fields", target.title),
                 ));
-                out.lines.push((Mark::Note, sanitize::clean(&e.message)));
+                out.lines.extend(notes(why(kube::Error::Api(e))));
             }
             (Err(e), _) | (_, Err(e)) => {
                 // such as a namespace that an earlier document creates
                 out.changes += 1;
                 out.lines
                     .push((Mark::Head, format!("{}: cannot preview", target.title)));
-                out.lines.push((Mark::Note, why(e)));
+                out.lines.extend(notes(why(e)));
             }
         }
     }
@@ -315,27 +336,40 @@ async fn apply(
 ) -> Vec<Shown> {
     let mut types = resources::discover(&client).await;
     let mut lines = Vec::new();
+    let defines_kinds = docs.iter().any(|d| d["kind"] == "CustomResourceDefinition");
     for doc in docs.iter() {
         let mut found = target(&client, &types, &default_ns, doc);
-        if found.is_err() {
-            types = resources::discover(&client).await; // the file may have just added the kind
+        // a kind the file has just defined takes a moment to be served
+        let tries = if defines_kinds { 10 } else { 1 };
+        for attempt in 0..tries {
+            if found.is_ok() {
+                break;
+            }
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            types = resources::discover(&client).await;
             found = target(&client, &types, &default_ns, doc);
         }
-        let result = match found {
-            Ok(t) => match t
-                .api
-                .patch(&t.name, &params(force, false), &Patch::Apply(doc))
-                .await
-            {
-                Ok(_) => (Mark::Added, format!("{}: applied", t.title)),
-                Err(e) => (Mark::Removed, format!("{}: {}", t.title, why(e))),
-            },
-            Err(e) => (
-                Mark::Removed,
-                sanitize::clean(&format!("{}: {e}", title(doc))),
-            ),
+        let (name, failed) = match found {
+            Ok(t) => {
+                let sent = t
+                    .api
+                    .patch(&t.name, &params(force, false), &Patch::Apply(doc))
+                    .await;
+                (t.title, sent.err().map(why))
+            }
+            Err(e) => (title(doc), Some(vec![sanitize::clean(&e)])),
         };
-        lines.push(result);
+        match failed {
+            None => lines.push((Mark::Added, format!("{name}: applied"))),
+            Some(said) => {
+                let mut said = said.into_iter();
+                let first = said.next().unwrap_or_default();
+                lines.push((Mark::Removed, format!("{name}: {first}")));
+                lines.extend(said.map(|l| (Mark::Note, l)));
+            }
+        }
     }
     lines
 }
@@ -346,13 +380,13 @@ fn summary(results: &[Shown]) -> String {
         .filter(|r| r.0 == Mark::Removed)
         .map(|r| r.1.as_str())
         .collect();
-    let done = results.len() - failed.len();
+    let done = results.iter().filter(|r| r.0 == Mark::Added).count();
     match failed.first() {
         None => format!("applied {done} of {done}"),
         Some(first) => format!(
             "apply failed for {} of {}: {first}",
             failed.len(),
-            results.len()
+            done + failed.len()
         ),
     }
 }
@@ -489,6 +523,7 @@ impl ApplyView {
             .title(format!(" Apply {}{force} ", self.file))
             .title_bottom(format!(" {footer} "));
         self.height = area.height.saturating_sub(2).max(1) as usize;
+        let lines = wrap(lines, area.width.saturating_sub(4) as usize);
         self.scroll = self.scroll.min(lines.len().saturating_sub(self.height));
         let shown: Vec<Line> = if lines.is_empty() {
             vec![Line::raw(note.to_string())]
@@ -595,5 +630,15 @@ mod tests {
         let text = format!("{before}{after}");
         assert!(!text.contains("b2xk") && !text.contains("bmV3") && !text.contains("c2Ft"));
         assert_ne!(after["data"]["a"], after["data"]["b"]);
+    }
+
+    #[test]
+    fn long_and_empty_lines_keep_every_character() {
+        let lines = vec![
+            (Mark::Note, "abcdef".to_string()),
+            (Mark::Same, String::new()),
+        ];
+        let rows: Vec<String> = wrap(&lines, 4).into_iter().map(|r| r.1).collect();
+        assert_eq!(rows, ["abcd", "ef", ""]);
     }
 }

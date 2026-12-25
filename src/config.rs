@@ -88,6 +88,7 @@ pub fn run(terminal: &mut DefaultTerminal, argv: &[String]) -> Result<(), String
     let Some((program, args)) = argv.split_first() else {
         return Ok(());
     };
+    crate::shell::survive_interrupt();
     ratatui::restore();
     println!("$ {}", argv.join(" "));
     let status = Command::new(program).args(args).status();

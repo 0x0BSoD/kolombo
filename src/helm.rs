@@ -120,8 +120,10 @@ pub async fn rollback(
 ) -> String {
     let args = rollback_args(context.as_deref(), &namespace, &name, revision);
     let run = tokio::task::spawn_blocking(move || {
+        use std::os::unix::process::CommandExt;
         std::process::Command::new("helm")
             .args(args)
+            .process_group(0) // a Ctrl+C meant for a plugin must not stop it half way
             .stdin(std::process::Stdio::null())
             .output()
     });

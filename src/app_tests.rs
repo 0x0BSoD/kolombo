@@ -88,6 +88,13 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
             }
             p if p.ends_with("/jobs") => Some(crate::fake::list("Job", &[FAILED_JOB])),
             "/api/v1/namespaces/apps/configmaps/settings" => Some((200, CONFIG.into())),
+            // owned by another manager until forced
+            "/api/v1/namespaces/apps/configmaps/owned" if uri.contains("force=true") => {
+                Some((200, CONFIG.replace("settings", "owned")))
+            }
+            "/api/v1/namespaces/apps/configmaps/owned" if uri.contains('?') => Some(
+                crate::fake::status(409, "Apply failed with 2 conflicts:\\n- .data.first\\n- .data.second"),
+            ),
             // does not exist: a GET (no query) finds nothing, a PATCH creates it
             "/api/v1/namespaces/apps/configmaps/fresh" if uri.contains('?') => {
                 Some((200, CONFIG.replace("settings", "fresh")))
@@ -238,6 +245,7 @@ fn with_app(forbid_deployments: bool, test: impl FnOnce(&mut Harness)) {
     let number = HARNESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let saved = std::env::temp_dir().join(format!("kolombo-app-{}-{number}", std::process::id()));
     app.save_dir = Some(saved);
+    app.config = Default::default(); // not the one of whoever runs the tests
     let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
     term.clear().unwrap();
     let snap = app.tick();
@@ -948,4 +956,36 @@ fn flux_objects_are_reconciled_and_suspended_unless_read_only() {
             sent[1].2
         );
     });
+}
+
+#[test]
+fn a_conflict_shows_every_field_and_force_is_previewed_first() {
+    let file = std::env::temp_dir().join(format!("kolombo-conflict-{}.yaml", std::process::id()));
+    let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: owned, namespace: apps}\n";
+    std::fs::write(&file, yaml).unwrap();
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("apply");
+        h.text(file.to_str().unwrap());
+        h.key(KeyCode::Enter);
+        let wait = |h: &mut Harness, text: &str| {
+            for _ in 0..300 {
+                h.frame();
+                if h.screen().contains(text) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no {text}: {}", h.screen());
+        };
+        wait(h, "F takes the conflicting fields over");
+        assert!(h.screen().contains(".data.first"), "{}", h.screen());
+        assert!(h.screen().contains(".data.second"), "{}", h.screen());
+        h.key(KeyCode::Char('F'));
+        wait(h, "would be created");
+        let sent = h.sent.lock().unwrap();
+        assert!(sent.iter().all(|r| r.1.contains("dryRun")), "{sent:?}");
+        assert!(sent.last().unwrap().1.contains("force=true"), "{sent:?}");
+    });
+    std::fs::remove_file(file).unwrap();
 }

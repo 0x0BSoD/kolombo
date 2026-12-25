@@ -913,6 +913,7 @@ const SERVICE_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -930,6 +931,7 @@ const SERVICE_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1031,6 +1033,7 @@ const NODE_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1060,6 +1063,7 @@ const CRONJOB_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("^d", "delete"),
     ("Esc", "back"),
 ];
@@ -1073,6 +1077,7 @@ const CRONJOB_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("^d", "delete"),
     ("Esc", "back"),
 ];
@@ -1086,6 +1091,7 @@ const WORKLOAD_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1122,6 +1128,7 @@ const WORKLOAD_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1142,6 +1149,7 @@ const SCALE_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1159,6 +1167,7 @@ const SCALE_ONLY_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1177,6 +1186,7 @@ const SCALE_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1193,6 +1203,7 @@ const SCALE_ONLY_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1208,6 +1219,7 @@ const FLUX_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("^d", "delete"),
     ("Esc", "back"),
 ];
@@ -1219,6 +1231,7 @@ const FLUX_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("^d", "delete"),
     ("Esc", "back"),
 ];
@@ -1235,6 +1248,7 @@ const ARGO_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1252,6 +1266,7 @@ const ARGO_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1267,6 +1282,7 @@ const HOP_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1282,6 +1298,7 @@ const INGRESS_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1295,6 +1312,7 @@ const HOP_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1309,6 +1327,7 @@ const INGRESS_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1324,6 +1343,7 @@ const ROUTES_HINTS_NS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -1338,6 +1358,7 @@ const ROUTES_HINTS: Hints = &[
     (":", "resource"),
     ("e", "edit"),
     ("y", "yaml"),
+    ("!", "plugins"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -5754,11 +5775,9 @@ impl<'a> App<'a> {
                     if let Some(g) = views::generic(&self.stack)
                         && let Some(object) = find_in(g.store(), &key)
                     {
-                        let (patch, message) = flux::patch(op, &object);
                         let api = g.api_for(&key);
-                        let done = format!("{real}: {message}");
                         let label = format!("flux {real}");
-                        let work = async move { patch_message(api, real, patch, done).await };
+                        let work = flux::run(api, real, op, (*object).clone());
                         spawn_op(rt, tx, self.activity, label, work);
                     }
                 }

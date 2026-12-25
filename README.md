@@ -7,7 +7,7 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
 
 > **Status:** early and under active development. It has only been developed step by step as a
 > learning project; expect rough edges. Several actions change the cluster (edit, delete, cordon,
-> drain), so try it on a test cluster first.
+> drain, apply, rollback and more), so try it on a test cluster first.
 
 ## Features
 
@@ -117,7 +117,7 @@ Run the tests with `cargo test`.
 
 Options: `-n NAMESPACE` starts in a namespace, a resource name or alias starts on that list, and
 `--readonly` refuses every action that changes the cluster (delete, create, scale, restart, edit,
-cordon, drain, shell, debug). The header shows a `READ-ONLY` badge. Port forwards still work.
+cordon, drain, shell, debug, apply, rollback, plugins, Flux). The header shows a `READ-ONLY` badge. Port forwards still work.
 `--debug` prints the connection steps (context, server, auth plugin, server version) to stderr before
 the UI opens; if startup hangs, the last line shows where.
 

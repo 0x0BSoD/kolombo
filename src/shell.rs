@@ -48,6 +48,7 @@ fn debug_args(t: &Target, image: &str) -> Vec<String> {
 
 /// Hand the terminal to `kubectl debug`, and take it back when its container's shell ends.
 pub fn debug(terminal: &mut DefaultTerminal, t: &Target, image: &str) -> Result<(), String> {
+    survive_interrupt();
     ratatui::restore();
     println!("adding a debug container to {}…", t.pod);
     let status = Command::new("kubectl")
@@ -89,8 +90,17 @@ fn reason(stderr: &str) -> String {
         .to_string()
 }
 
+/// While a child has the terminal, Ctrl+C reaches the whole process group. A handler (not an
+/// ignore, which the child would inherit) lets the child end and Kolombo stay.
+pub fn survive_interrupt() {
+    use tokio::signal::unix::{SignalKind, signal};
+    // the handler stays installed after the stream is dropped
+    let _ = signal(SignalKind::interrupt());
+}
+
 /// Hand the terminal to a shell in the container, and take it back when the shell ends.
 pub fn open(terminal: &mut DefaultTerminal, t: &Target) -> Result<(), String> {
+    survive_interrupt();
     ratatui::restore();
     println!("connecting to {}/{}…", t.pod, t.container);
     let result = probe(t).and_then(|shell| {
@@ -121,6 +131,17 @@ mod tests {
             debug_args(&t, "-x").join(" "),
             "--context prod debug -it -n ns p --image=-x --target=c"
         );
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_leaves_us_running() {
+        survive_interrupt();
+        let status = Command::new("sh")
+            .args(["-c", "kill -INT $PPID"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
     #[test]

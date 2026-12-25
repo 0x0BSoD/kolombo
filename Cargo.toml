@@ -25,6 +25,7 @@ tokio = { version = "1.54.1", features = [
   "time",
   "net",
   "io-util",
+  "signal",
 ] }
 
 [profile.release]

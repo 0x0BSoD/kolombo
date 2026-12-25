@@ -4,7 +4,10 @@ use k8s_openapi::{
     jiff,
     serde_json::{Value, json},
 };
-use kube::api::DynamicObject;
+use kube::{
+    Api,
+    api::{DynamicObject, Patch, PatchParams},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
@@ -15,6 +18,30 @@ pub enum Op {
 /// Flux's own API groups: `kustomize.`, `helm.`, `source.` and the rest.
 pub fn serves(group: &str) -> bool {
     group.ends_with(".toolkit.fluxcd.io")
+}
+
+fn suspended(object: &DynamicObject) -> bool {
+    object.data["spec"]["suspend"].as_bool() == Some(true)
+}
+
+/// Do `op`, and say what came of it.
+pub async fn run(api: Api<DynamicObject>, name: String, op: Op, object: DynamicObject) -> String {
+    // controllers ignore the request while suspended
+    if op == Op::Reconcile && suspended(&object) {
+        return format!("{name}: suspended, resume it first");
+    }
+    let (change, done) = patch(op, &object);
+    match api
+        .patch(&name, &PatchParams::default(), &Patch::Merge(change))
+        .await
+    {
+        // a kind without the field has it pruned, and the request still succeeds
+        Ok(now) if op == Op::ToggleSuspend && suspended(&now) == suspended(&object) => {
+            format!("{name}: update failed: this kind cannot be suspended")
+        }
+        Ok(_) => format!("{name}: {done}"),
+        Err(e) => format!("{name}: update failed: {e}"),
+    }
 }
 
 /// The merge patch for `op`, and what to say once it is in.
@@ -28,10 +55,10 @@ pub fn patch(op: Op, object: &DynamicObject) -> (Value, &'static str) {
             "reconcile requested",
         ),
         Op::ToggleSuspend => {
-            let suspended = object.data["spec"]["suspend"].as_bool() == Some(true);
+            let was = suspended(object);
             (
-                json!({"spec": {"suspend": !suspended}}),
-                if suspended { "resumed" } else { "suspended" },
+                json!({"spec": {"suspend": !was}}),
+                if was { "resumed" } else { "suspended" },
             )
         }
     }
