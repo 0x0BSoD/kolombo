@@ -20,6 +20,8 @@ const NEW_SET: &str = r#"{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metada
 
 const CONFIG: &str = r#"{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "settings", "namespace": "apps"}, "data": {"level": "info"}}"#;
 
+const KUSTOMIZATION: &str = r#"{"apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": "Kustomization", "metadata": {"name": "infra", "namespace": "apps"}, "spec": {"suspend": false}}"#;
+
 /// Namespaces, one pod, one deployment and enough discovery for `:`. Deletes never answer.
 fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)> {
     move |uri: &str| {
@@ -50,10 +52,18 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
             ),
             "/apis" => Some((
                 200,
-                r#"{"kind": "APIGroupList", "groups": [{"name": "apps", "versions": [{"groupVersion": "apps/v1", "version": "v1"}]}, {"name": "batch", "versions": [{"groupVersion": "batch/v1", "version": "v1"}]}, {"name": "example.com", "versions": [{"groupVersion": "example.com/v1", "version": "v1"}]}]}"#.into(),
+                r#"{"kind": "APIGroupList", "groups": [{"name": "apps", "versions": [{"groupVersion": "apps/v1", "version": "v1"}]}, {"name": "batch", "versions": [{"groupVersion": "batch/v1", "version": "v1"}]}, {"name": "kustomize.toolkit.fluxcd.io", "versions": [{"groupVersion": "kustomize.toolkit.fluxcd.io/v1", "version": "v1"}]}, {"name": "example.com", "versions": [{"groupVersion": "example.com/v1", "version": "v1"}]}]}"#.into(),
             )),
             "/apis/apps/v1" => resources("apps/v1", &resource("deployments", "Deployment", "deploy")),
             "/apis/batch/v1" => resources("batch/v1", &resource("jobs", "Job", "jobs")),
+            "/apis/kustomize.toolkit.fluxcd.io/v1" => resources(
+                "kustomize.toolkit.fluxcd.io/v1",
+                &resource("kustomizations", "Kustomization", "ks"),
+            ),
+            p if p.ends_with("/kustomizations") && uri.contains("limit=") => {
+                Some(crate::fake::list("Kustomization", &[KUSTOMIZATION]))
+            }
+            p if p.ends_with("/kustomizations/infra") => Some((200, KUSTOMIZATION.into())),
             "/apis/example.com/v1" => resources(
                 "example.com/v1",
                 &resource("widgets", "Widget", "wg"),
@@ -903,5 +913,39 @@ fn a_plugin_gets_the_object_and_read_only_mode_runs_none() {
         h.open("zz");
         let crumbs = h.crumbs().to_lowercase();
         assert!(crumbs.contains("configmap"), "{crumbs}");
+    });
+}
+
+#[test]
+fn flux_objects_are_reconciled_and_suspended_unless_read_only() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("kustomizations");
+        h.row("infra");
+        let wait = |h: &mut Harness, n: usize| {
+            for _ in 0..300 {
+                h.frame();
+                if h.sent.lock().unwrap().len() >= n {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("only {:?}", h.sent.lock().unwrap());
+        };
+        set_readonly(true);
+        h.key(KeyCode::Char('S'));
+        assert!(h.sent.lock().unwrap().is_empty());
+        set_readonly(false);
+        h.key(KeyCode::Char('S'));
+        wait(h, 1);
+        h.key(KeyCode::Char('r'));
+        wait(h, 2);
+        let sent = h.sent.lock().unwrap();
+        assert!(sent[0].2.contains(r#""suspend":true"#), "{}", sent[0].2);
+        assert!(
+            sent[1].2.contains("reconcile.fluxcd.io/requestedAt"),
+            "{}",
+            sent[1].2
+        );
     });
 }

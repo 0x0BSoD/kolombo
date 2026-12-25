@@ -4,13 +4,13 @@
 use crate::resources::ResourceInfo;
 use crate::table::{Printer, Table as PrintedTable};
 use crate::{
-    ARGO_HINTS, ARGO_HINTS_NS, CRONJOB_HINTS, CRONJOB_HINTS_NS, Details, GENERIC_DETAILS_HINTS,
-    GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS, HOP_HINTS_NS, Hints,
-    INGRESS_HINTS, INGRESS_HINTS_NS, Item, ListKind, ListView, MetricsState, NODE_DETAILS_HINTS,
-    NODE_HINTS, PodFilter, ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS, SCALE_HINTS_NS,
-    SCALE_ONLY_HINTS, SCALE_ONLY_HINTS_NS, SECRET_YAML_HINTS, SERVICE_HINTS, SERVICE_HINTS_NS,
-    WORKLOAD_HINTS, WORKLOAD_HINTS_NS, YAML_HINTS, created_secs, created_text, field, labels_of,
-    render_details, render_list, status_span, visible_items, watch,
+    ARGO_HINTS, ARGO_HINTS_NS, CRONJOB_HINTS, CRONJOB_HINTS_NS, Details, FLUX_HINTS, FLUX_HINTS_NS,
+    GENERIC_DETAILS_HINTS, GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS,
+    HOP_HINTS_NS, Hints, INGRESS_HINTS, INGRESS_HINTS_NS, Item, ListKind, ListView, MetricsState,
+    NODE_DETAILS_HINTS, NODE_HINTS, PodFilter, ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS,
+    SCALE_HINTS_NS, SCALE_ONLY_HINTS, SCALE_ONLY_HINTS_NS, SECRET_YAML_HINTS, SERVICE_HINTS,
+    SERVICE_HINTS_NS, WORKLOAD_HINTS, WORKLOAD_HINTS_NS, YAML_HINTS, created_secs, created_text,
+    field, labels_of, render_details, render_list, status_span, visible_items, watch,
     yaml_view::{Outcome, YamlView},
 };
 use crate::{
@@ -77,11 +77,12 @@ pub enum Action {
     Delete(Vec<String>), // list keys
     PortForward(String), // list key of a Service: opens the ports popup
     Edit(String),
-    Scale(String),        // list key: ask for a replica count
-    Restart(String),      // list key: ask to roll the pods
-    Argo(String, ArgoOp), // list key: refresh, sync or pause an Argo CD Application
-    Trigger(String),      // list key: ask to run a CronJob now
-    Suspend(String),      // list key: suspend or resume a CronJob
+    Scale(String),                 // list key: ask for a replica count
+    Restart(String),               // list key: ask to roll the pods
+    Argo(String, ArgoOp),          // list key: refresh, sync or pause an Argo CD Application
+    Flux(String, crate::flux::Op), // list key: reconcile, suspend or resume
+    Trigger(String),               // list key: ask to run a CronJob now
+    Suspend(String),               // list key: suspend or resume a CronJob
     Images {
         title: String,
         rows: Vec<(String, usize)>,
@@ -102,6 +103,13 @@ pub enum ArgoOp {
 pub struct Filter {
     pub crumbs: Vec<String>, // the path that led here
     pub keep: net_panes::Keep,
+}
+
+fn flux_op(c: char) -> crate::flux::Op {
+    match c {
+        'r' => crate::flux::Op::Reconcile,
+        _ => crate::flux::Op::ToggleSuspend,
+    }
 }
 
 fn argo_op(c: char) -> ArgoOp {
@@ -488,6 +496,10 @@ impl GenericView {
         panes::kind_of(&self.info).is_some_and(panes::argo_app)
     }
 
+    fn is_flux(&self) -> bool {
+        crate::flux::serves(&self.info.group)
+    }
+
     fn restartable(&self) -> bool {
         panes::kind_of(&self.info).is_some_and(panes::restartable)
     }
@@ -517,6 +529,8 @@ impl GenericView {
             NODE_HINTS
         } else if self.is_argo_app() {
             if ns { ARGO_HINTS_NS } else { ARGO_HINTS }
+        } else if self.is_flux() {
+            if ns { FLUX_HINTS_NS } else { FLUX_HINTS }
         } else if self.scalable() && !self.restartable() {
             if ns {
                 SCALE_ONLY_HINTS_NS
@@ -709,6 +723,9 @@ impl GenericView {
                 KeyCode::Char(c @ ('r' | 'H' | 'S' | 'p')) if self.is_argo_app() => {
                     return Some(Action::Argo(k, argo_op(c)));
                 }
+                KeyCode::Char(c @ ('r' | 'S')) if self.is_flux() => {
+                    return Some(Action::Flux(k, flux_op(c)));
+                }
                 KeyCode::Char('t') if self.is_cronjob() => return Some(Action::Trigger(k)),
                 KeyCode::Char('S') if self.is_cronjob() => return Some(Action::Suspend(k)),
                 KeyCode::Char('y') => self.open_yaml(&k),
@@ -844,6 +861,9 @@ impl GenericView {
             KeyCode::Char('R') if self.restartable() => return selected.map(Action::Restart),
             KeyCode::Char(c @ ('r' | 'H' | 'S' | 'p')) if self.is_argo_app() => {
                 return selected.map(|k| Action::Argo(k, argo_op(c)));
+            }
+            KeyCode::Char(c @ ('r' | 'S')) if self.is_flux() => {
+                return selected.map(|k| Action::Flux(k, flux_op(c)));
             }
             KeyCode::Char('t') if self.is_cronjob() => return selected.map(Action::Trigger),
             KeyCode::Char('S') if self.is_cronjob() => return selected.map(Action::Suspend),

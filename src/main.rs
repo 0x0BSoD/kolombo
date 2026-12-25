@@ -12,6 +12,7 @@ mod drain;
 mod events;
 #[cfg(test)]
 mod fake;
+mod flux;
 mod generic_view;
 mod helm;
 mod history;
@@ -1196,6 +1197,29 @@ const SCALE_ONLY_HINTS: Hints = &[
     ("^d", "delete"),
     ("< >", "sort column"),
     ("A", "asc/desc"),
+    ("Esc", "back"),
+];
+const FLUX_HINTS_NS: Hints = &[
+    ("r", "reconcile"),
+    ("S", "suspend/resume"),
+    ("^n", "namespace"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("^d", "delete"),
+    ("Esc", "back"),
+];
+const FLUX_HINTS: Hints = &[
+    ("r", "reconcile"),
+    ("S", "suspend/resume"),
+    ("d", "describe"),
+    ("/", "search"),
+    (":", "resource"),
+    ("e", "edit"),
+    ("y", "yaml"),
+    ("^d", "delete"),
     ("Esc", "back"),
 ];
 // Argo CD Applications: Enter walks to the resource tree.
@@ -5723,6 +5747,19 @@ impl<'a> App<'a> {
                             }
                             Err(e) => self.message = format!("{real}: {e}"),
                         }
+                    }
+                }
+                Some(generic_view::Action::Flux(key, op)) => {
+                    let real = key.rsplit('/').next().unwrap_or(&key).to_string();
+                    if let Some(g) = views::generic(&self.stack)
+                        && let Some(object) = find_in(g.store(), &key)
+                    {
+                        let (patch, message) = flux::patch(op, &object);
+                        let api = g.api_for(&key);
+                        let done = format!("{real}: {message}");
+                        let label = format!("flux {real}");
+                        let work = async move { patch_message(api, real, patch, done).await };
+                        spawn_op(rt, tx, self.activity, label, work);
                     }
                 }
                 Some(generic_view::Action::Delete(names)) => {

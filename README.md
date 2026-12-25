@@ -69,6 +69,8 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   `data`; copying then puts the plain value on the clipboard.
 - **Helm history** (`H` in `:helm`): the revisions Helm keeps; Enter on an older one rolls back with
   `helm rollback` (needs `helm` in `PATH`).
+- **Flux**: in the list of any `*.toolkit.fluxcd.io` type, `r` asks for a reconcile now and `S` suspends or
+  resumes. `:hr` also names Kolombo's own Helm view; the Flux HelmRelease is the next row in the picker.
 - **Your own aliases and commands**, in `~/.config/kolombo/config.yaml`. An alias is another name to type
   after `:` or on the command line. `!` on a highlighted namespace, pod or listed object offers the
   commands configured for that kind; the terminal is theirs until you press Enter. `{context}`,
