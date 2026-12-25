@@ -32,6 +32,8 @@ pub struct YamlView {
     name: String,
     value: Value, // the object as a generic YAML tree, so any resource kind works
     show_all: bool,
+    secret: bool, // the object is a Secret: `x` shows `data` decoded
+    decoded: bool,
     lines: Vec<String>,
     folded: HashSet<usize>, // indexes into `lines` of collapsed blocks
     cursor: usize,          // position in visible(), not in `lines`
@@ -83,6 +85,23 @@ fn to_lines(value: &Value, show_all: bool) -> Vec<String> {
         .lines()
         .map(String::from)
         .collect()
+}
+
+/// A Secret with `data` turned back into text; values that are not UTF-8 are only described.
+fn decode_secret(secret: &Value) -> Value {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut out = secret.clone();
+    if let Some(data) = out.get_mut("data").and_then(Value::as_mapping_mut) {
+        for value in data.values_mut() {
+            let Some(raw) = value.as_str().and_then(|s| STANDARD.decode(s).ok()) else {
+                continue;
+            };
+            let text = String::from_utf8(raw)
+                .unwrap_or_else(|e| format!("<binary, {} bytes>", e.as_bytes().len()));
+            *value = Value::String(text);
+        }
+    }
+    out
 }
 
 /// `key: value` -> (key, value). None for plain/quoted scalars and list items.
@@ -142,6 +161,8 @@ impl YamlView {
             name,
             value,
             show_all: false,
+            secret: false,
+            decoded: false,
             lines,
             folded: HashSet::new(),
             cursor: 0,
@@ -149,6 +170,32 @@ impl YamlView {
             height: 0,
             anchor: None,
         }
+    }
+
+    /// A view of a Secret, still base64 until `x`.
+    pub fn secret(name: String, value: Value) -> Self {
+        Self {
+            secret: true,
+            ..Self::new(name, value)
+        }
+    }
+
+    pub fn is_secret(&self) -> bool {
+        self.secret
+    }
+
+    /// Rebuild the text after a view option changed.
+    fn reload(&mut self) {
+        let shown = if self.decoded {
+            decode_secret(&self.value)
+        } else {
+            self.value.clone()
+        };
+        self.lines = to_lines(&shown, self.show_all);
+        self.folded.clear(); // indexes no longer line up
+        self.anchor = None;
+        self.cursor = 0;
+        self.scroll = 0;
     }
 
     /// Indexes of lines on screen: children of folded blocks are skipped.
@@ -232,6 +279,9 @@ impl YamlView {
         if self.anchor.is_some() {
             tags.push(Span::styled(" -- VISUAL -- ", bold.fg(Color::Yellow)));
         }
+        if self.decoded {
+            tags.push(Span::styled(" DECODED ", bold.fg(Color::Red)));
+        }
         if !self.show_all {
             tags.push(Span::styled(" service fields hidden ", dim));
         }
@@ -266,11 +316,11 @@ impl YamlView {
             }
             KeyCode::Char('s') => {
                 self.show_all = !self.show_all;
-                self.lines = to_lines(&self.value, self.show_all);
-                self.folded.clear(); // indexes no longer line up
-                self.anchor = None;
-                self.cursor = 0;
-                self.scroll = 0;
+                self.reload();
+            }
+            KeyCode::Char('x') if self.secret => {
+                self.decoded = !self.decoded;
+                self.reload();
             }
             KeyCode::Char('v' | 'V') => {
                 self.anchor = if self.anchor.is_some() {
@@ -306,6 +356,18 @@ mod tests {
         assert_eq!(block_end(&l, 0), 2);
         assert_eq!(block_end(&l, 2), 5);
         assert_eq!(block_end(&l, 5), 6);
+    }
+
+    #[test]
+    fn decodes_secret_data_without_raw_control_bytes() {
+        // "hunter2", "a\x1b[31m\nb", [0xff, 0x00]
+        let v: Value =
+            serde_yaml_ng::from_str("data:\n  p: aHVudGVyMg==\n  esc: YRtbMzFtCmI=\n  bin: /wA=\n")
+                .unwrap();
+        let text = to_lines(&decode_secret(&v), false).join("\n");
+        assert!(text.contains("p: hunter2"), "{text}");
+        assert!(text.contains("<binary, 2 bytes>"), "{text}");
+        assert!(!text.contains('\x1b'), "{text:?}");
     }
 
     #[test]

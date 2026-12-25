@@ -691,21 +691,6 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
             .map(|(n, i)| vec![Span::styled(format!("{n}  "), dim), Span::raw(i.clone())])
             .collect();
         rows.extend(lines("Images", imgs));
-        let conditions: Vec<Vec<Span>> = st["conditions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|c| {
-                let ok = c["status"] == "True";
-                let reason = text(&c["reason"]);
-                vec![
-                    mark(ok),
-                    Span::raw(format!(" {}  ", text(&c["type"]))),
-                    Span::styled(reason, dim),
-                ]
-            })
-            .collect();
-        rows.extend(lines("Conditions", conditions));
     }
     rows.push(field("Created", Span::raw(created_text(&o.metadata))));
     rows.push(field(
@@ -754,7 +739,7 @@ mod tests {
         assert!(
             text.contains("maxSurge 25%, maxUnavailable 1")
                 && text.contains("app=web")
-                && text.contains("MinimumReplicasAvailable")
+                && !text.contains("MinimumReplicasAvailable") // shown in the Conditions table
         );
 
         let scaled = obj(

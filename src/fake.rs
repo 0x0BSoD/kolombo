@@ -1,0 +1,37 @@
+//! A scripted API server for tests: every request goes to `answer`, `None` leaves it hanging.
+
+use kube::{Client, client::Body};
+
+pub fn client(mut answer: impl FnMut(&str) -> Option<(u16, String)> + Send + 'static) -> Client {
+    let (service, mut handle) =
+        tower_test::mock::pair::<http::Request<Body>, http::Response<Body>>();
+    tokio::spawn(async move {
+        let mut hanging = Vec::new();
+        while let Some((request, send)) = handle.next_request().await {
+            match answer(&request.uri().to_string()) {
+                Some((status, json)) => {
+                    let response = http::Response::builder().status(status);
+                    send.send_response(response.body(Body::from(json.into_bytes())).unwrap());
+                }
+                None => hanging.push(send), // dropping it would fail the request
+            }
+        }
+    });
+    Client::new(service, "default")
+}
+
+/// A list response of `kind` with these items (JSON objects).
+pub fn list(kind: &str, items: &[&str]) -> (u16, String) {
+    let body = format!(
+        r#"{{"apiVersion": "v1", "kind": "{kind}List", "metadata": {{"resourceVersion": "1"}}, "items": [{}]}}"#,
+        items.join(",")
+    );
+    (200, body)
+}
+
+pub fn status(code: u16, message: &str) -> (u16, String) {
+    let body = format!(
+        r#"{{"kind": "Status", "apiVersion": "v1", "status": "Failure", "message": "{message}", "reason": "Forbidden", "code": {code}}}"#
+    );
+    (code, body)
+}

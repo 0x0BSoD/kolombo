@@ -2,7 +2,7 @@
 //! and RBAC (Role, ClusterRole, RoleBinding, ClusterRoleBinding).
 
 use crate::net_panes::{Hop, target};
-use crate::panes::{Pane, lines, mark, num, ratio, text};
+use crate::panes::{Pane, lines, num, ratio, text};
 use crate::resources::ResourceInfo;
 use crate::{created_text, field, status_span};
 use k8s_openapi::serde_json::Value;
@@ -47,22 +47,6 @@ pub(crate) fn unique(items: impl Iterator<Item = String>) -> Vec<String> {
 
 pub(crate) fn condition<'a>(o: &'a DynamicObject, kind: &str) -> Option<&'a Value> {
     arr(&o.data["status"]["conditions"]).find(|c| c["type"].as_str() == Some(kind))
-}
-
-pub(crate) fn conditions(o: &DynamicObject) -> Vec<Line<'static>> {
-    let dim = Style::new().fg(crate::theme::DIM);
-    lines(
-        "Conditions",
-        arr(&o.data["status"]["conditions"])
-            .map(|c| {
-                vec![
-                    mark(c["status"] == "True"),
-                    Span::raw(format!(" {}  ", text(&c["type"]))),
-                    Span::styled(text(&c["reason"]), dim),
-                ]
-            })
-            .collect(),
-    )
 }
 
 // ---- HorizontalPodAutoscaler ---------------------------------------------------------------
@@ -333,7 +317,6 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
                     .map(|m| vec![Span::raw(m)])
                     .collect(),
             ));
-            rows.extend(conditions(o));
         }
         Pane::Pdb => {
             let or_dash = |s: String| if s.is_empty() { "-".into() } else { s };
@@ -357,7 +340,6 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
             ));
             let selector = crate::panes::selector_string(&spec["selector"]);
             rows.push(field("Selector", Span::raw(selector)));
-            rows.extend(conditions(o));
         }
         Pane::Crd => {
             let names = &spec["names"];
@@ -395,7 +377,6 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
                     })
                     .collect(),
             ));
-            rows.extend(conditions(o));
         }
         Pane::Role => {
             const SHOWN: usize = 40;

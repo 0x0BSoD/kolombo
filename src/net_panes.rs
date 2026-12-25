@@ -824,7 +824,6 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
                 "Parameters",
                 Span::raw(param_text(&spec["parametersRef"])),
             ));
-            rows.extend(lines("Conditions", condition_lines(&st["conditions"])));
         }
         Pane::Gateway => {
             rows.push(field("Class", Span::raw(text(&spec["gatewayClassName"]))));
@@ -836,12 +835,10 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
                 )),
             ));
             rows.extend(lines("Listeners", nonempty(listener_lines(o))));
-            rows.extend(lines("Conditions", condition_lines(&st["conditions"])));
         }
         Pane::ListenerSet => {
             rows.push(field("Parent", Span::raw(ref_parent(&spec["parentRef"]))));
             rows.extend(lines("Listeners", nonempty(listener_lines(o))));
-            rows.extend(lines("Conditions", condition_lines(&st["conditions"])));
         }
         Pane::Route => {
             rows.push(field("Hostnames", Span::raw(hostnames(o))));

@@ -35,3 +35,7 @@ panic = "abort"
 
 [profile.dev]
 debug = "line-tables-only"
+
+[dev-dependencies]
+http = "1"
+tower-test = "0.4.0"

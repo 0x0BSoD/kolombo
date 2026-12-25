@@ -2,24 +2,29 @@
 //! the columns are the ones every object has: name, a guessed status, age and labels.
 
 use crate::resources::ResourceInfo;
+use crate::table::{Printer, Table as PrintedTable};
 use crate::{
-    ARGO_HINTS, ARGO_HINTS_NS, Details, GENERIC_DETAILS_HINTS, GENERIC_DETAILS_HINTS_NS,
-    GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS, HOP_HINTS_NS, Hints, Item, ListKind, ListView,
-    MetricsState, NODE_DETAILS_HINTS, NODE_HINTS, PodFilter, ROUTES_HINTS, ROUTES_HINTS_NS,
-    SCALE_HINTS, SCALE_HINTS_NS, SERVICE_HINTS, SERVICE_HINTS_NS, WORKLOAD_HINTS,
-    WORKLOAD_HINTS_NS, YAML_HINTS, created_secs, created_text, field, labels_of, render_details,
-    render_list, status_span, visible_items,
+    ARGO_HINTS, ARGO_HINTS_NS, CRONJOB_HINTS, CRONJOB_HINTS_NS, Details, GENERIC_DETAILS_HINTS,
+    GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS, HOP_HINTS_NS, Hints,
+    Item, ListKind, ListView, MetricsState, NODE_DETAILS_HINTS, NODE_HINTS, PodFilter,
+    ROUTES_HINTS, ROUTES_HINTS_NS, SCALE_HINTS, SCALE_HINTS_NS, SECRET_YAML_HINTS, SERVICE_HINTS,
+    SERVICE_HINTS_NS, WORKLOAD_HINTS, WORKLOAD_HINTS_NS, YAML_HINTS, created_secs, created_text,
+    field, labels_of, render_details, render_list, status_span, visible_items, watch,
     yaml_view::{Outcome, YamlView},
 };
+use crate::{
+    ObjectExtra,
+    events::{self, EventWatch},
+};
 use crate::{net_panes, nodes, panes};
-use futures::StreamExt;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use k8s_openapi::api::core::v1::Pod;
 use kube::{
     Api, Client, ResourceExt,
     core::{ApiResource, DynamicObject, GroupVersionKind},
-    runtime::{WatchStreamExt, reflector, reflector::Store, watcher},
+    runtime::{reflector, reflector::Store, watcher},
 };
+use ratatui::style::Color;
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -63,6 +68,8 @@ pub enum Action {
     Scale(String),        // list key: ask for a replica count
     Restart(String),      // list key: ask to roll the pods
     Argo(String, ArgoOp), // list key: refresh, sync or pause an Argo CD Application
+    Trigger(String),      // list key: ask to run a CronJob now
+    Suspend(String),      // list key: suspend or resume a CronJob
     Images {
         title: String,
         rows: Vec<(String, usize)>,
@@ -100,25 +107,26 @@ pub struct GenericView {
     client: Client,
     resource: ApiResource,
     store: Store<DynamicObject>,
-    task: JoinHandle<()>,
+    pub watch: watch::Watch,
     usage: Option<Arc<Mutex<MetricsState>>>, // live node usage, only for the node list
     usage_task: Option<JoinHandle<()>>,
     pods: Option<Store<Pod>>, // every pod of the cluster, only to count them per node
-    pods_task: Option<JoinHandle<()>>,
-    pub loading: u64,          // Activity id of the "loading" spinner
-    error: Arc<Mutex<String>>, // last watch error, shown in the status line
+    _pods_watch: Option<watch::Watch>,
+    pub loading: u64, // Activity id of the "loading" spinner
     pub list: ListView,
     viewing: Option<String>,
+    rt: tokio::runtime::Handle,
+    events: Option<EventWatch>, // of the object in the details view
+    printer: Option<Printer>,   // the server's columns, for a type without a pane
     yaml: Option<YamlView>,
-    typing: bool,
+    pub typing: bool,
     pub filter: Option<Filter>,     // set when this list is a drill-down
     pub forwarded: HashSet<String>, // list keys with a port forward, set by the main loop
 }
 
 impl Drop for GenericView {
     fn drop(&mut self) {
-        self.task.abort();
-        for t in self.usage_task.iter().chain(&self.pods_task) {
+        if let Some(t) = &self.usage_task {
             t.abort();
         }
     }
@@ -253,19 +261,7 @@ impl GenericView {
         };
         let writer = reflector::store::Writer::<DynamicObject>::new(resource.clone());
         let store = writer.as_reader();
-        let error: Arc<Mutex<String>> = Arc::default();
-        let stream = reflector(
-            writer,
-            watcher(api, watcher::Config::default()).modify(|o| o.metadata.managed_fields = None),
-        )
-        .default_backoff()
-        .applied_objects();
-        let err = error.clone();
-        let task = rt.spawn(stream.for_each(move |item| {
-            // Keep the newest watch error (RBAC, type without watch support) for the status line.
-            *err.lock().unwrap() = item.err().map(|e| e.to_string()).unwrap_or_default();
-            async {}
-        }));
+        let watch = watch::spawn(rt, api, watcher::Config::default(), writer);
         let usage = nodes::is_nodes(&info).then(Arc::<Mutex<MetricsState>>::default);
         let usage_task = usage.clone().map(|shared| {
             let client = client.clone();
@@ -281,34 +277,33 @@ impl GenericView {
                 }
             })
         });
-        let (pods, pods_task) = if nodes::is_nodes(&info) {
+        let (pods, pods_watch) = if nodes::is_nodes(&info) {
             let (store, writer) = reflector::store::<Pod>();
-            let stream = reflector(
-                writer,
-                watcher(Api::<Pod>::all(client.clone()), watcher::Config::default())
-                    .modify(|o| o.metadata.managed_fields = None),
-            )
-            .default_backoff()
-            .applied_objects();
-            (Some(store), Some(rt.spawn(stream.for_each(|_| async {}))))
+            let api = Api::<Pod>::all(client.clone());
+            let watch = watch::spawn(rt, api, watcher::Config::default(), writer);
+            (Some(store), Some(watch))
         } else {
             (None, None)
         };
+        let printer =
+            (panes::kind_of(&info).is_none() && !nodes::is_nodes(&info)).then(Printer::default);
         Self {
             info,
             scope,
             client: client.clone(),
             resource,
             store: store.clone(),
-            task,
+            watch,
             usage,
             usage_task,
             pods,
-            pods_task,
+            _pods_watch: pods_watch,
             loading,
-            error,
             list: ListView::sorted(sort),
             viewing: None,
+            rt: rt.clone(),
+            events: None,
+            printer,
             yaml: None,
             typing: false,
             filter: None,
@@ -327,6 +322,19 @@ impl GenericView {
         }
     }
 
+    #[cfg(test)]
+    pub fn has_columns(&self) -> bool {
+        self.table().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn highlighted(&self) -> Option<String> {
+        let items = self.items();
+        let visible = visible_items(&items, &self.list, &SkimMatcherV2::default());
+        let row = self.list.table.selected()?;
+        visible.get(row).map(|i| i.name.clone())
+    }
+
     pub fn store(&self) -> &Store<DynamicObject> {
         &self.store
     }
@@ -340,18 +348,32 @@ impl GenericView {
             .map(nodes::pod_counts)
             .or_else(|| nodes::is_nodes(&self.info).then(HashMap::new));
         let keep = |o: &&Arc<DynamicObject>| self.filter.as_ref().is_none_or(|f| (f.keep)(o));
+        let table = self.table();
         self.store
             .state()
             .iter()
             .filter(keep)
             .map(|o| {
-                let item = dyn_item(o, all, counts.as_ref(), panes::kind_of(&self.info));
+                let mut item = dyn_item(o, all, counts.as_ref(), panes::kind_of(&self.info));
+                if let Some(t) = &table {
+                    let (status, cells) = t.row(&o.namespace().unwrap_or_default(), &o.name_any());
+                    item.extra = Some(cells.into_iter().map(|c| (c, Color::Reset)).collect());
+                    if t.has_status {
+                        item.status = status; // shown, sorted and searched as ours would be
+                    }
+                }
                 Item {
                     forwarded: self.forwarded.contains(&item.name),
                     ..item
                 }
             })
             .collect()
+    }
+
+    /// The printer columns, once the server has sent some.
+    fn table(&self) -> Option<Arc<PrintedTable>> {
+        let table = self.printer.as_ref()?.table();
+        (table.has_status || !table.titles.is_empty()).then_some(table)
     }
 
     fn all(&self) -> bool {
@@ -402,11 +424,19 @@ impl GenericView {
         panes::kind_of(&self.info).is_some_and(panes::restartable)
     }
 
+    fn is_cronjob(&self) -> bool {
+        panes::kind_of(&self.info) == Some(panes::Pane::CronJob)
+    }
+
     pub fn hints(&self) -> Hints {
         let ns = self.can_pick_namespace();
         let pane = panes::kind_of(&self.info);
-        if self.yaml.is_some() {
-            YAML_HINTS
+        if let Some(y) = &self.yaml {
+            if y.is_secret() {
+                SECRET_YAML_HINTS
+            } else {
+                YAML_HINTS
+            }
         } else if self.viewing.is_some() {
             if nodes::is_nodes(&self.info) {
                 NODE_DETAILS_HINTS
@@ -421,6 +451,8 @@ impl GenericView {
             if ns { ARGO_HINTS_NS } else { ARGO_HINTS }
         } else if self.scalable() || self.restartable() {
             if ns { SCALE_HINTS_NS } else { SCALE_HINTS }
+        } else if self.is_cronjob() {
+            if ns { CRONJOB_HINTS_NS } else { CRONJOB_HINTS }
         } else if self.is_service() {
             if ns { SERVICE_HINTS_NS } else { SERVICE_HINTS }
         } else if pane.is_some_and(panes::has_pods) {
@@ -442,15 +474,17 @@ impl GenericView {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, status: &str) {
         let items = self.items();
+        self.list.waiting = !self.watch.listed();
         self.list.prune(&items);
-        let error = self.error.lock().unwrap().clone();
-        let status = if error.is_empty() {
-            status.to_string()
-        } else {
-            format!("watch error: {error}")
-        };
+        self.follow_events();
+        if let Some(printer) = &mut self.printer
+            && self.watch.listed()
+        {
+            let (rt, client, scope) = (&self.rt, &self.client, self.scope.as_deref());
+            printer.follow(rt, client, &self.resource, scope, &self.store.state());
+        }
         if let Some(y) = &mut self.yaml {
-            y.render(frame, area, &status);
+            y.render(frame, area, status);
             return;
         }
         if let Some(key) = &self.viewing {
@@ -464,12 +498,17 @@ impl GenericView {
                         .pods
                         .as_ref()
                         .map_or(0, |p| nodes::pod_counts(p).get(key).copied().unwrap_or(0));
+                    let extra = self.events.as_mut().map(|events| ObjectExtra {
+                        conditions: events::conditions(&o),
+                        events,
+                    });
                     return render_details(
                         frame,
                         area,
                         &details_of(&self.info, &o, usage.as_ref(), pods),
                         &mut TableState::default(),
-                        &status,
+                        status,
+                        extra,
                     );
                 }
                 None => self.viewing = None, // deleted while open
@@ -478,9 +517,11 @@ impl GenericView {
         let matcher = SkimMatcherV2::default();
         let visible = visible_items(&items, &self.list, &matcher);
         let snapshot = self.usage.as_ref().map(|u| u.lock().unwrap().clone());
-        let kind = match (snapshot.as_ref(), panes::kind_of(&self.info)) {
-            (Some(m), _) => ListKind::Nodes(m),
-            (None, Some(w)) => ListKind::Pane(w),
+        let table = self.table();
+        let kind = match (snapshot.as_ref(), panes::kind_of(&self.info), &table) {
+            (Some(m), ..) => ListKind::Nodes(m),
+            (None, Some(w), _) => ListKind::Pane(w),
+            (None, None, Some(t)) => ListKind::Printed(t),
             _ => ListKind::Namespaces,
         };
         render_list(
@@ -490,7 +531,7 @@ impl GenericView {
             &visible,
             items.len(),
             &mut self.list,
-            &status,
+            status,
         );
         if self.typing {
             let popup = frame
@@ -506,6 +547,26 @@ impl GenericView {
                 popup.y + 1,
             ));
         }
+    }
+
+    /// Watch the events of the object whose details are open, and no other.
+    fn follow_events(&mut self) {
+        if self.events.as_ref().map(|e| &e.key) == self.viewing.as_ref() {
+            return;
+        }
+        self.events = self.viewing.as_ref().and_then(|key| {
+            let object = crate::find_in(&self.store, key)?;
+            let (kind, group) = (&self.info.kind, &self.info.group);
+            let key = key.clone();
+            Some(EventWatch::open(
+                &self.rt,
+                &self.client,
+                key,
+                &object,
+                kind,
+                group,
+            ))
+        });
     }
 
     /// The key of the highlighted row, in the order the list shows.
@@ -540,6 +601,19 @@ impl GenericView {
         }
         let node = nodes::is_nodes(&self.info);
         if let Some(k) = self.viewing.clone() {
+            if let Some(events) = &mut self.events {
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        events.scroll.select_next();
+                        return None;
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        events.scroll.select_previous();
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
             match key.code {
                 KeyCode::Char('d') if ctrl => return Some(Action::Delete(vec![k])),
                 KeyCode::Char('e') => return Some(Action::Edit(k)),
@@ -548,6 +622,8 @@ impl GenericView {
                 KeyCode::Char(c @ ('r' | 'H' | 'S' | 'p')) if self.is_argo_app() => {
                     return Some(Action::Argo(k, argo_op(c)));
                 }
+                KeyCode::Char('t') if self.is_cronjob() => return Some(Action::Trigger(k)),
+                KeyCode::Char('S') if self.is_cronjob() => return Some(Action::Suspend(k)),
                 KeyCode::Char('y') => self.open_yaml(&k),
                 KeyCode::Char('i') if node => {
                     let on_node = |p: &&Arc<Pod>| {
@@ -674,6 +750,8 @@ impl GenericView {
             KeyCode::Char(c @ ('r' | 'H' | 'S' | 'p')) if self.is_argo_app() => {
                 return selected.map(|k| Action::Argo(k, argo_op(c)));
             }
+            KeyCode::Char('t') if self.is_cronjob() => return selected.map(Action::Trigger),
+            KeyCode::Char('S') if self.is_cronjob() => return selected.map(Action::Suspend),
             KeyCode::Esc | KeyCode::Char('q') if self.list.query.is_empty() => {
                 return Some(Action::Close);
             }
@@ -752,7 +830,15 @@ impl GenericView {
     fn open_yaml(&mut self, key: &str) {
         let value =
             crate::find_in(&self.store, key).and_then(|o| serde_yaml_ng::to_value(&*o).ok());
-        self.yaml = value.map(|v| YamlView::new(key.to_string(), v));
+        let secret = self.info.group.is_empty() && self.info.name == "secrets";
+        self.yaml = value.map(|v| {
+            let name = key.to_string();
+            if secret {
+                YamlView::secret(name, v)
+            } else {
+                YamlView::new(name, v)
+            }
+        });
     }
 }
 
