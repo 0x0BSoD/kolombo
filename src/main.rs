@@ -4,6 +4,7 @@ mod apply;
 mod argo_panes;
 mod batch_panes;
 mod capi_panes;
+mod config;
 mod container_view;
 mod core_panes;
 mod dashboard;
@@ -941,6 +942,7 @@ const DASHBOARD_HINTS: Hints = &[
 ];
 
 const LIST_HINTS: Hints = &[
+    ("!", "plugins"),
     ("Enter", "pods"),
     ("/", "search"),
     (":", "resource"),
@@ -956,6 +958,7 @@ const LIST_HINTS: Hints = &[
 ];
 // No ^n for pods: a pod can't be made from a name alone.
 const POD_HINTS: Hints = &[
+    ("!", "plugins"),
     ("/", "search"),
     ("Enter", "logs"),
     ("^f", "port forward"),
@@ -973,6 +976,7 @@ const POD_HINTS: Hints = &[
     ("Esc/q", "back"),
 ];
 const DETAILS_HINTS: Hints = &[
+    ("!", "plugins"),
     ("e", "edit"),
     ("y", "yaml"),
     ("^n", "new"),
@@ -980,6 +984,7 @@ const DETAILS_HINTS: Hints = &[
     ("Esc", "back"),
 ];
 const POD_DETAILS_HINTS: Hints = &[
+    ("!", "plugins"),
     ("^f", "port forward"),
     ("j/k", "select"),
     ("Enter", "container"),
@@ -1952,6 +1957,8 @@ async fn main() -> anyhow::Result<()> {
         if types.is_empty() {
             types = resources::builtin(); // discovery failed; `po`, `ns` and friends still work
         }
+        let (config, _) = config::Config::load(config_path().as_deref());
+        let query = config.expand(&query).to_string();
         let info = resources::matches(&types, &query, &SkimMatcherV2::default())
             .into_iter()
             .next()
@@ -2084,6 +2091,10 @@ fn debug_kubeconfig() {
     if let Some(command) = exec {
         debug(|| format!("auth: exec plugin `{command}` (it may wait for a login)"));
     }
+}
+
+fn config_path() -> Option<std::path::PathBuf> {
+    Some(state::default_path()?.with_file_name("config.yaml"))
 }
 
 /// `[--readonly] [--debug] [-n|--namespace NAME] [RESOURCE]`
@@ -2353,6 +2364,11 @@ enum Modal {
         objects: usize,
         force: bool,
         yes: bool,
+    },
+    Plugins {
+        object: config::Object,
+        plugins: Vec<config::Plugin>,
+        sel: usize,
     },
     Notice(String), // stays until dismissed
     Contexts {
@@ -2894,6 +2910,25 @@ fn render_modal(
                 .centered(Constraint::Length(width), Constraint::Length(height));
             frame.render_widget(Clear, area);
             frame.render_widget(paragraph, area);
+        }
+        Modal::Plugins {
+            object,
+            plugins,
+            sel,
+        } => {
+            let height = plugins.len().min(12) as u16 + 2;
+            let area = frame
+                .area()
+                .centered(Constraint::Percentage(50), Constraint::Length(height));
+            frame.render_widget(Clear, area);
+            let rows = plugins
+                .iter()
+                .map(|p| ListItem::new(format!("{}  ({})", p.name, p.command)));
+            let list = List::new(rows)
+                .block(Block::bordered().title(format!(" Run on {} ", object.name)))
+                .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            let mut state = ratatui::widgets::ListState::default().with_selected(Some(*sel));
+            frame.render_stateful_widget(list, area, &mut state);
         }
         Modal::ApplyFile(path) => {
             let area = frame
@@ -3734,6 +3769,7 @@ enum Flow {
         container: String,
         image: String,
     },
+    Plugin(Vec<String>), // program and arguments
 }
 
 /// Which store the object to edit is in.
@@ -3797,6 +3833,7 @@ struct App<'a> {
     saved: state::State, // what the file holds right now
     switching: Option<Switching>,
     save_dir: Option<std::path::PathBuf>, // where `Ctrl+s` writes
+    config: config::Config,
 }
 
 impl<'a> App<'a> {
@@ -3820,6 +3857,8 @@ impl<'a> App<'a> {
             activity,
             notices,
         } = ops;
+        let (config, warning) = config::Config::load(config_path().as_deref());
+        let notice = if notice.is_empty() { warning } else { notice };
         // Spinners of the previous session are gone with it; operations are still running.
         activity.items.retain(|a| a.mutates);
         if !ns_watch.listed() {
@@ -3858,6 +3897,7 @@ impl<'a> App<'a> {
             state,
             switching: None,
             save_dir: save::dir(),
+            config,
         };
         app.reopen();
         app
@@ -4025,6 +4065,30 @@ impl<'a> App<'a> {
             Ok(view) => self.stack.push(View::Apply(Box::new(view))),
             Err(e) => self.message = format!("cannot apply {path}: {e}"),
         }
+    }
+
+    /// `!`: the configured commands for this kind of object.
+    fn ask_plugins(&mut self, kind: &str, namespace: String, name: String) {
+        if readonly() {
+            self.message = "read-only mode: plugins are disabled".into();
+            return;
+        }
+        let plugins = self.config.plugins_for(kind);
+        if plugins.is_empty() {
+            self.message = format!("no plugin for {kind} in config.yaml");
+            return;
+        }
+        let context = &self.info.context;
+        self.modal = Some(Modal::Plugins {
+            object: config::Object {
+                context: (context != NO_CONTEXT).then(|| context.clone()),
+                kind: kind.to_string(),
+                namespace,
+                name,
+            },
+            plugins,
+            sel: 0,
+        });
     }
 
     /// Open the `:` popup.
@@ -4320,6 +4384,7 @@ impl<'a> App<'a> {
         }
         let res_matches: Vec<resources::ResourceInfo> = match &self.modal {
             Some(Modal::Command { query, .. }) => {
+                let query = self.config.expand(query);
                 resources::matches(&resource_types.get(), query, &self.matcher)
             }
             _ => vec![],
@@ -4757,6 +4822,32 @@ impl<'a> App<'a> {
                         containers,
                         sel,
                         image,
+                    })
+                }
+                Modal::Plugins {
+                    object,
+                    plugins,
+                    mut sel,
+                } => {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => return None,
+                        KeyCode::Enter => {
+                            match plugins.get(sel)?.argv(&object) {
+                                Ok(argv) => return Some(Flow::Plugin(argv)),
+                                Err(e) => self.message = format!("not run: {e}"),
+                            }
+                            return None;
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => sel = sel.saturating_sub(1),
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            sel = (sel + 1).min(plugins.len().saturating_sub(1))
+                        }
+                        _ => {}
+                    }
+                    Some(Modal::Plugins {
+                        object,
+                        plugins,
+                        sel,
                     })
                 }
                 Modal::ApplyFile(mut path) => match key.code {
@@ -5502,6 +5593,11 @@ impl<'a> App<'a> {
                     text,
                     decoded,
                 }) => self.save(&name, "yaml", &text, decoded),
+                Some(generic_view::Action::Plugins {
+                    kind,
+                    namespace,
+                    name,
+                }) => self.ask_plugins(&kind, namespace, name),
                 Some(generic_view::Action::History(of)) => {
                     let history = history::History::open(rt, client, of);
                     self.stack.push(View::History(Box::new(history)));
@@ -5581,6 +5677,7 @@ impl<'a> App<'a> {
         let mut shell_target: Option<(String, Option<String>)> = None; // (pod, this container)
         let mut quit = false;
         let mut debug_target: Option<(String, Option<String>)> = None; // (pod, this container)
+        let mut plugin_target: Option<String> = None; // the highlighted row's key
         let mut open_dashboard = false;
         let mut open_yaml: Option<YamlView> = None;
         let Some(View::Listing(level)) = self.stack.last_mut() else {
@@ -5676,6 +5773,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('D') if in_pods => {
                     debug_target = level.viewing.clone().map(|p| (p, None));
                 }
+                KeyCode::Char('!') => plugin_target = level.viewing.clone(),
                 KeyCode::Char('y') => yaml_target = level.viewing.clone(),
                 _ => {}
             }
@@ -5731,6 +5829,7 @@ impl<'a> App<'a> {
                 KeyCode::Char('D') if in_pods => {
                     debug_target = selected.clone().map(|p| (p, None));
                 }
+                KeyCode::Char('!') => plugin_target = selected.clone(),
                 KeyCode::Char('s') if ctrl && in_pods => {
                     shell_target = selected.clone().map(|p| (p, None));
                 }
@@ -5792,6 +5891,17 @@ impl<'a> App<'a> {
         self.stack.extend(open_yaml.map(View::Yaml));
         if let Some((pod, container)) = debug_target {
             self.ask_debug(pod, container);
+        }
+        if let Some(key) = plugin_target {
+            match views::pods(&self.stack) {
+                Some(pods) => {
+                    if let Some(pod) = find_in(&pods.store, &key) {
+                        let (ns, name) = (pod.namespace().unwrap_or_default(), pod.name_any());
+                        self.ask_plugins("pods", ns, name);
+                    }
+                }
+                None => self.ask_plugins("namespaces", String::new(), key),
+            }
         }
         if quit {
             return self.quit();
@@ -5933,6 +6043,11 @@ fn run_app(
                 container,
                 image,
             }) => app.debug(terminal, &pod, &container, &image),
+            Some(Flow::Plugin(argv)) => {
+                if let Err(e) = config::run(terminal, &argv) {
+                    app.message = format!("plugin failed: {e}");
+                }
+            }
             Some(Flow::Edit(target, name)) => app.edit(terminal, target, &name),
         }
     }

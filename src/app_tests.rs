@@ -880,3 +880,28 @@ fn apply_creates_only_after_the_answer() {
     });
     std::fs::remove_file(file).unwrap();
 }
+
+#[test]
+fn a_plugin_gets_the_object_and_read_only_mode_runs_none() {
+    with_app(false, |h| {
+        h.app.config = serde_yaml_ng::from_str(
+            "aliases: {zz: configmaps}\nplugins: [{name: who, scopes: [pods], command: echo, args: ['{namespace}/{name}']}]",
+        )
+        .unwrap();
+        h.row("apps");
+        h.key(KeyCode::Char('!'));
+        assert!(h.app.modal.is_none(), "no plugin for namespaces");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        set_readonly(true);
+        h.key(KeyCode::Char('!'));
+        assert!(h.app.modal.is_none());
+        set_readonly(false);
+        h.key(KeyCode::Char('!'));
+        let flow = h.press(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(flow, Some(Flow::Plugin(argv)) if argv == ["echo", "apps/web-1"]));
+        h.open("zz");
+        let crumbs = h.crumbs().to_lowercase();
+        assert!(crumbs.contains("configmap"), "{crumbs}");
+    });
+}

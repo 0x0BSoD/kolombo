@@ -67,6 +67,21 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   container cannot be removed again until the pod is deleted.
 - **YAML pane** with highlighting, folding, vim keys, visual selection and copy. On a Secret, `x` decodes
   `data`; copying then puts the plain value on the clipboard.
+- **Your own aliases and commands**, in `~/.config/kolombo/config.yaml`. An alias is another name to type
+  after `:` or on the command line. `!` on a highlighted namespace, pod or listed object offers the
+  commands configured for that kind; the terminal is theirs until you press Enter. `{context}`,
+  `{namespace}`, `{name}` and `{kind}` are filled in, each argument stays one argument (no shell), and
+  nothing is run under `--readonly`.
+
+  ```yaml
+  aliases:
+    dp: deployments
+  plugins:
+    - name: stern logs
+      scopes: [pods]        # plural resource names, or "*"
+      command: stern
+      args: ["--context", "{context}", "-n", "{namespace}", "{name}"]
+  ```
 - **Apply a YAML file** (`:apply`, then the path): first a server-side dry run with a diff per object,
   then, after a yes, the apply itself with the text that was previewed. Fields owned by others are
   reported as conflicts; `F` takes them over. Secret values are hidden in the diff. A document without

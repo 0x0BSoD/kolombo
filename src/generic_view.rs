@@ -57,6 +57,11 @@ pub enum Action {
         text: String,
         decoded: bool,
     }, // `Ctrl+s` in the YAML pane
+    Plugins {
+        kind: String,
+        namespace: String,
+        name: String,
+    }, // `!`
     History(crate::history::Workload), // `H`: revisions of a workload
     Tree(crate::tree_view::Source),    // Enter on an Argo CD Application: its resource tree
     Open {
@@ -435,6 +440,15 @@ impl GenericView {
         }))
     }
 
+    fn plugins(&self, key: &str) -> Option<Action> {
+        let o = crate::find_in(&self.store, key)?;
+        Some(Action::Plugins {
+            kind: self.info.name.clone(),
+            namespace: o.namespace().unwrap_or_default(),
+            name: o.name_any(),
+        })
+    }
+
     /// `T`: what hangs below `key`, for the kinds that have something below them.
     fn tree(&self, key: &str) -> Option<Action> {
         if !self.has_tree() {
@@ -698,6 +712,7 @@ impl GenericView {
                 KeyCode::Char('t') if self.is_cronjob() => return Some(Action::Trigger(k)),
                 KeyCode::Char('S') if self.is_cronjob() => return Some(Action::Suspend(k)),
                 KeyCode::Char('y') => self.open_yaml(&k),
+                KeyCode::Char('!') => return self.plugins(&k),
                 KeyCode::Char('T') => return self.tree(&k),
                 KeyCode::Char('H') if self.restartable() => return self.history(&k),
                 KeyCode::Char('i') if node => {
@@ -814,6 +829,7 @@ impl GenericView {
             KeyCode::Char('C') if node => return selected.map(Action::Drain),
             KeyCode::Char('l') => return selected.and_then(|k| self.logs(&k)),
             KeyCode::Char('T') => return selected.and_then(|k| self.tree(&k)),
+            KeyCode::Char('!') => return selected.and_then(|k| self.plugins(&k)),
             KeyCode::Char('H') if self.restartable() => {
                 return selected.and_then(|k| self.history(&k));
             }
