@@ -8,23 +8,29 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 /// The table is a whole list request, so a busy resource is asked no more often than this.
 const INTERVAL: Duration = Duration::from_secs(5);
 /// Columns every list here already has.
-const OWN: [&str; 3] = ["Name", "Age", "Created At"];
+const OWN: [&str; 3] = ["name", "age", "created at"];
+/// Some columns render a time as "5m", which only a new request moves on.
+const REFRESH: Duration = Duration::from_secs(60);
 const MAX_WIDTH: usize = 40;
 
 #[derive(Default)]
 pub struct Table {
     pub titles: Vec<String>,
     pub widths: Vec<u16>,
-    rows: HashMap<(String, String), Vec<String>>, // by namespace and name
+    pub has_status: bool, // the server has a Status column: it takes the place of our guess
+    rows: HashMap<(String, String), Row>, // by namespace and name
 }
 
+/// One object's status, if the server has that column, and its other cells.
+type Row = (String, Vec<String>);
+
 impl Table {
-    pub fn cells(&self, namespace: &str, name: &str) -> Vec<String> {
+    pub fn row(&self, namespace: &str, name: &str) -> Row {
         self.rows
             .get(&(namespace.to_string(), name.to_string()))
             .cloned()
             // newer than the last answer: empty until the next one
-            .unwrap_or_else(|| vec![String::new(); self.titles.len()])
+            .unwrap_or_else(|| (String::new(), vec![String::new(); self.titles.len()]))
     }
 
     /// From a `meta.k8s.io/v1` Table. Columns of priority above 0 are what `-o wide` adds.
@@ -32,14 +38,18 @@ impl Table {
         if answer["kind"] != "Table" {
             return None; // a server that ignored the Accept header sends the plain list
         }
-        let columns: Vec<(usize, String)> = answer["columnDefinitions"]
+        let mut columns: Vec<(usize, String)> = answer["columnDefinitions"]
             .as_array()?
             .iter()
             .enumerate()
             .filter(|(_, c)| c["priority"].as_i64().unwrap_or(0) == 0)
             .filter_map(|(i, c)| Some((i, sanitize::clean(c["name"].as_str()?))))
-            .filter(|(_, name)| !OWN.contains(&name.as_str()))
+            .filter(|(_, name)| !OWN.contains(&name.to_lowercase().as_str()))
             .collect();
+        let status = columns
+            .iter()
+            .position(|(_, name)| name.eq_ignore_ascii_case("status"))
+            .map(|at| columns.remove(at).0);
         let mut widths: Vec<usize> = columns.iter().map(|(_, t)| t.chars().count()).collect();
         let mut rows = HashMap::new();
         for row in answer["rows"].as_array().into_iter().flatten() {
@@ -52,7 +62,8 @@ impl Table {
             }
             let meta = &row["object"]["metadata"];
             let key = (text(&meta["namespace"]), text(&meta["name"]));
-            rows.insert(key, cells);
+            let status = status.map_or_else(String::new, |i| text(&row["cells"][i]));
+            rows.insert(key, (status, cells));
         }
         Some(Self {
             titles: columns.into_iter().map(|(_, t)| t).collect(),
@@ -60,6 +71,7 @@ impl Table {
                 .into_iter()
                 .map(|w| w.min(MAX_WIDTH) as u16)
                 .collect(),
+            has_status: status.is_some(),
             rows,
         })
     }
@@ -102,7 +114,8 @@ impl Printer {
         if self.task.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
-        if self.asked.is_some_and(|(_, at)| at.elapsed() < INTERVAL) {
+        let age = self.asked.map(|(_, at)| at.elapsed());
+        if age.is_some_and(|a| a < INTERVAL) {
             return;
         }
         let fingerprint = objects.iter().fold(0, |sum: u64, o| {
@@ -115,7 +128,9 @@ impl Printer {
                 .hash(&mut h);
             sum.wrapping_add(h.finish())
         });
-        if self.asked.is_some_and(|(seen, _)| seen == fingerprint) {
+        // unchanged objects are asked about rarely: that also retries a request that failed
+        let unchanged = self.asked.is_some_and(|(seen, _)| seen == fingerprint);
+        if unchanged && age.is_some_and(|a| a < REFRESH) {
             return;
         }
         self.asked = Some((fingerprint, Instant::now()));
@@ -159,8 +174,55 @@ mod tests {
         });
         let table = Table::parse(&answer).unwrap();
         assert_eq!(table.titles, ["Size"]);
-        assert_eq!(table.cells("x", "a"), ["3"]);
-        assert_eq!(table.cells("x", "other"), [""]);
+        assert_eq!(table.row("x", "a").1, ["3"]);
+        assert_eq!(table.row("x", "other").1, [""]);
         assert!(Table::parse(&k8s_openapi::serde_json::json!({"kind": "List"})).is_none());
+    }
+
+    #[test]
+    fn a_status_column_becomes_the_status() {
+        let answer = k8s_openapi::serde_json::json!({
+            "kind": "Table",
+            "columnDefinitions": [{"name": "NAME"}, {"name": "status"}, {"name": "Size"}],
+            "rows": [{"cells": ["a", "Broken", 1], "object": {"metadata": {"name": "a"}}}],
+        });
+        let table = Table::parse(&answer).unwrap();
+        assert!(table.has_status);
+        assert_eq!(table.titles, ["Size"]);
+        assert_eq!(table.row("", "a"), ("Broken".into(), vec!["1".into()]));
+    }
+
+    #[test]
+    fn wide_columns_do_not_squeeze_out_the_name() {
+        let table = Table {
+            titles: vec!["A".into(), "B".into(), "C".into()],
+            widths: vec![40, 40, 40],
+            ..Default::default()
+        };
+        let item = Item {
+            name: "a-rather-long-object-name".into(),
+            forwarded: false,
+            status: String::new(),
+            created: 0,
+            labels: Vec::new(),
+            pod: None,
+            node: None,
+            extra: Some(vec![("x".into(), Color::Reset); 3]),
+        };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut list = ListView::sorted(Default::default());
+        term.draw(|f| {
+            let kind = ListKind::Printed(&table);
+            render_list(f, f.area(), kind, &[&item], 1, &mut list, "");
+        })
+        .unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains(&item.name), "{screen}");
     }
 }

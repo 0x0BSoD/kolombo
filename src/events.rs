@@ -155,8 +155,13 @@ pub fn conditions(object: &DynamicObject) -> Vec<Condition> {
     let text = |v: &k8s_openapi::serde_json::Value| {
         sanitize::clean(&v.as_str().unwrap_or_default().replace('\n', " "))
     };
-    object.data["status"]["conditions"]
+    let status = &object.data["status"];
+    // Cluster API also writes them under `v1beta2`
+    let found = status["conditions"]
         .as_array()
+        .filter(|c| !c.is_empty())
+        .or_else(|| status["v1beta2"]["conditions"].as_array());
+    found
         .into_iter()
         .flatten()
         .map(|c| Condition {
@@ -209,5 +214,26 @@ mod tests {
         assert_eq!(super::wrap("aaa bbb cc", 7), ["aaa bbb", "cc"]);
         assert_eq!(super::wrap("abcdefgh", 3), ["abc", "def", "gh"]);
         assert_eq!(super::wrap("", 3), [""]);
+    }
+
+    /// Does ratatui show a row taller than the space there is for it?
+    #[test]
+    fn a_message_taller_than_the_box_still_shows() {
+        use super::*;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 4)).unwrap();
+        term.draw(|f| {
+            let row = Row::new([Cell::from(Text::from_iter(["first", "2", "3", "4", "5"]))]);
+            let table = Table::new([row.height(5)], [Constraint::Fill(1)]);
+            f.render_stateful_widget(table, f.area(), &mut TableState::default());
+        })
+        .unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("first"), "{screen}");
     }
 }

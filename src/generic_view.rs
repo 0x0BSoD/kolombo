@@ -349,10 +349,6 @@ impl GenericView {
             .or_else(|| nodes::is_nodes(&self.info).then(HashMap::new));
         let keep = |o: &&Arc<DynamicObject>| self.filter.as_ref().is_none_or(|f| (f.keep)(o));
         let table = self.table();
-        // the server's own status column says it better than our guess
-        let has_status = table
-            .as_ref()
-            .is_some_and(|t| t.titles.iter().any(|title| title == "Status"));
         self.store
             .state()
             .iter()
@@ -360,11 +356,11 @@ impl GenericView {
             .map(|o| {
                 let mut item = dyn_item(o, all, counts.as_ref(), panes::kind_of(&self.info));
                 if let Some(t) = &table {
-                    let cells = t.cells(&o.namespace().unwrap_or_default(), &o.name_any());
+                    let (status, cells) = t.row(&o.namespace().unwrap_or_default(), &o.name_any());
                     item.extra = Some(cells.into_iter().map(|c| (c, Color::Reset)).collect());
-                }
-                if has_status {
-                    item.status.clear();
+                    if t.has_status {
+                        item.status = status; // shown, sorted and searched as ours would be
+                    }
                 }
                 Item {
                     forwarded: self.forwarded.contains(&item.name),
@@ -377,7 +373,7 @@ impl GenericView {
     /// The printer columns, once the server has sent some.
     fn table(&self) -> Option<Arc<PrintedTable>> {
         let table = self.printer.as_ref()?.table();
-        (!table.titles.is_empty()).then_some(table)
+        (table.has_status || !table.titles.is_empty()).then_some(table)
     }
 
     fn all(&self) -> bool {

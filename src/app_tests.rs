@@ -41,9 +41,10 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
             ),
             "/apis" => Some((
                 200,
-                r#"{"kind": "APIGroupList", "groups": [{"name": "apps", "versions": [{"groupVersion": "apps/v1", "version": "v1"}]}, {"name": "example.com", "versions": [{"groupVersion": "example.com/v1", "version": "v1"}]}]}"#.into(),
+                r#"{"kind": "APIGroupList", "groups": [{"name": "apps", "versions": [{"groupVersion": "apps/v1", "version": "v1"}]}, {"name": "batch", "versions": [{"groupVersion": "batch/v1", "version": "v1"}]}, {"name": "example.com", "versions": [{"groupVersion": "example.com/v1", "version": "v1"}]}]}"#.into(),
             )),
             "/apis/apps/v1" => resources("apps/v1", &resource("deployments", "Deployment", "deploy")),
+            "/apis/batch/v1" => resources("batch/v1", &resource("jobs", "Job", "jobs")),
             "/apis/example.com/v1" => resources(
                 "example.com/v1",
                 &resource("widgets", "Widget", "wg"),
@@ -546,5 +547,39 @@ fn issues_never_looks_clean_when_a_list_is_forbidden() {
             h.screen()
         );
         assert!(!h.screen().contains("no problems found"), "{}", h.screen());
+    });
+}
+
+#[test]
+fn enter_on_an_issue_opens_the_object_and_esc_returns() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("issues");
+        h.until(
+            "the failed job",
+            |app, _| matches!(app.stack.last(), Some(View::Issues(i)) if i.len() > 0),
+        );
+        h.frame();
+        h.key(KeyCode::Char('G')); // the job: the deployment's problem sorts above it
+        h.key(KeyCode::Enter);
+        h.row("nightly");
+        assert_eq!(h.crumbs(), "Namespaces > issues > nightly > jobs");
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Issues");
+    });
+}
+
+#[test]
+fn a_command_from_issues_keeps_their_namespace() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.open("issues");
+        h.open("deploy");
+        assert_eq!(
+            views::generic(&h.app.stack).unwrap().scope.as_deref(),
+            Some("apps")
+        );
     });
 }

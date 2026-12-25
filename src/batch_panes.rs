@@ -1,6 +1,6 @@
 //! batch/v1: Jobs and CronJobs.
 
-use crate::panes::{Pane, images, lines, mark, num, owner, pod_containers, ratio, text};
+use crate::panes::{Pane, images, lines, num, owner, pod_containers, ratio, text};
 use crate::{created_text, field, format_age, status_span};
 use k8s_openapi::jiff;
 use k8s_openapi::serde_json::{Value, json};
@@ -248,16 +248,6 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
             ));
             rows.push(field("Owner", Span::raw(owner(o))));
             rows.extend(image_lines(pod_containers(o)));
-            let conds: Vec<Vec<Span>> = arr(&st["conditions"])
-                .map(|c| {
-                    vec![
-                        mark(c["status"] == "True"),
-                        Span::raw(format!(" {}  ", text(&c["type"]))),
-                        Span::styled(text(&c["reason"]), dim),
-                    ]
-                })
-                .collect();
-            rows.extend(lines("Conditions", conds));
         }
         Pane::CronJob => {
             let zone = spec["timeZone"]

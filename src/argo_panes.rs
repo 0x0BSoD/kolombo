@@ -250,20 +250,6 @@ fn sources_lines(spec: &Value) -> Vec<Vec<Span<'static>>> {
         .collect()
 }
 
-fn condition_lines(conds: &Value) -> Vec<Vec<Span<'static>>> {
-    arr(conds)
-        .map(|c| {
-            vec![
-                Span::styled(
-                    format!("{}  ", s(&c["type"])),
-                    Style::new().fg(Color::Yellow),
-                ),
-                Span::raw(s(&c["message"]).replace('\n', " ")),
-            ]
-        })
-        .collect()
-}
-
 fn ago(v: &Value) -> String {
     v.as_str()
         .and_then(|t| t.parse::<jiff::Timestamp>().ok())
@@ -336,7 +322,6 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
                 Span::raw(format!("{all} managed · {} out of sync", off.len())),
             ));
             rows.extend(lines("OutOfSync", off));
-            rows.extend(lines("Conditions", condition_lines(&st["conditions"])));
         }
         Pane::ApplicationSet => {
             let t = &spec["template"]["spec"];
@@ -360,7 +345,6 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
                 })
                 .collect();
             rows.extend(lines("Applications", nonempty(apps)));
-            rows.extend(lines("Conditions", condition_lines(&st["conditions"])));
         }
         Pane::AppProject => {
             rows.push(field("Description", Span::raw(text(&spec["description"]))));

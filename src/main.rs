@@ -3256,8 +3256,13 @@ fn render_list(
     };
     let workload = middle.is_some();
     let columns: Vec<(&str, Option<Column>, Constraint)> = if let Some(middle) = middle {
+        // the server's columns can be wide: the name must not be what gives way
+        let name = match kind {
+            ListKind::Printed(_) => Constraint::Min(30),
+            _ => Constraint::Fill(2),
+        };
         let mut c = vec![
-            ("NAME", Some(Column::Name), Constraint::Fill(2)),
+            ("NAME", Some(Column::Name), name),
             ("STATUS", Some(Column::Status), Constraint::Length(14)),
         ];
         c.extend(middle.into_iter().map(|(t, w)| (t, None, w)));
@@ -3781,20 +3786,20 @@ impl<'a> App<'a> {
             views::truncate(&mut self.stack, self.activity, below);
         }
         // the namespace to keep: the open list's, else the highlighted one
+        let listed_scope = match views::level(&self.stack) {
+            View::Generic(g) => Some(g.scope.clone()),
+            View::Issues(i) => Some(i.scope.clone()),
+            View::Listing(l) => l.pods.as_ref().map(|p| p.scope.clone()),
+            _ => None,
+        };
         let dashboard = self.stack.iter().any(|v| matches!(v, View::Dashboard(_)));
-        let scope = views::generic(&self.stack)
-            .map(|g| g.scope.clone())
-            .or_else(|| views::pods(&self.stack).map(|p| p.scope.clone()))
-            .unwrap_or_else(|| match dashboard {
-                true => self.state.namespace.clone(),
-                false => highlighted,
-            });
+        let scope = listed_scope.clone().unwrap_or_else(|| match dashboard {
+            true => self.state.namespace.clone(),
+            false => highlighted,
+        });
         let target = resource.target();
         // problems are looked for everywhere, unless a list of one namespace is open
-        let watched_scope = views::generic(&self.stack)
-            .map(|g| g.scope.clone())
-            .or_else(|| views::pods(&self.stack).map(|p| p.scope.clone()))
-            .flatten();
+        let watched_scope = listed_scope.flatten();
         // an unfiltered pod list is kept as it is; a node's or workload's pods are not "the pods"
         let keep = match self.stack.get(1) {
             Some(View::Listing(l)) if target == resources::Target::Pods => {

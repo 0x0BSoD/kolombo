@@ -152,10 +152,12 @@ Missing fields fall back to defaults and a damaged file is ignored, so it is saf
 - Pod edits often fail with `422` (immutable fields) or `409` (the kubelet changed the object);
   that is the API server, not a bug in the editor round trip.
 - Drain deletes pods. `Force` together with `Disable eviction` bypasses every safety check.
+- `:issues` watches every pod, workload and Job it covers, which is heavy on large clusters. It only
+  runs while the view is open.
 - A node's pod count needs a watch on every pod in the cluster, which is heavy on very large
   clusters. It only runs while the node list is open.
 - A type without a view of its own shows the server's printer columns, as `kubectl get` does. They
-  are fetched as a second list, at most every 5 seconds and only after objects change. If the server
+  are fetched as a second list: at most every 5 seconds after objects change, else once a minute. If the server
   does not send them, the list shows name, a guessed status, age and labels.
 - A kept edit file is mode `0600` in the temp directory. After a failed Secret edit it holds the secret; delete
   it when you are done.

@@ -119,34 +119,26 @@ fn deployment(d: &Deployment, now: i64) -> Verdict {
     overdue(since, now).then(|| ("Not available".into(), since))
 }
 
-/// Fewer ready than wanted, outside a rollout (a stuck one shows through its pods).
-fn short_of(ready: i32, want: i32, rolling: bool, created: Option<i64>, now: i64) -> Verdict {
-    (ready < want && !rolling && overdue(created, now))
-        .then(|| (format!("{ready}/{want} ready"), None))
+/// Pods that do not exist. Ones that exist and are not ready have rows of their own, with a grace
+/// period the set cannot give: it does not say since when it is short.
+fn short_of(ready: i32, want: i32, existing: i32, created: Option<i64>, now: i64) -> Verdict {
+    (existing < want && overdue(created, now)).then(|| (format!("{ready}/{want} ready"), None))
 }
 
 fn stateful_set(s: &StatefulSet, now: i64) -> Verdict {
     let status = s.status.as_ref()?;
     let want = s.spec.replicas.unwrap_or(1);
-    // while it rolls every pod exists; missing ones mean they cannot be created
-    let rolling = status.updated_replicas.unwrap_or(0) < want && status.replicas >= want;
     let created = secs(s.metadata.creation_timestamp.as_ref());
-    short_of(
-        status.ready_replicas.unwrap_or(0),
-        want,
-        rolling,
-        created,
-        now,
-    )
+    let ready = status.ready_replicas.unwrap_or(0);
+    short_of(ready, want, status.replicas, created, now)
 }
 
 fn daemon_set(d: &DaemonSet, now: i64) -> Verdict {
     let status = d.status.as_ref()?;
     let want = status.desired_number_scheduled;
-    let rolling = status.updated_number_scheduled.unwrap_or(0) < want
-        && status.current_number_scheduled >= want;
     let created = secs(d.metadata.creation_timestamp.as_ref());
-    short_of(status.number_ready, want, rolling, created, now)
+    let existing = status.current_number_scheduled;
+    short_of(status.number_ready, want, existing, created, now)
 }
 
 fn job(j: &Job) -> Verdict {
@@ -302,6 +294,11 @@ impl Issues {
         }
     }
 
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     /// Scan the stores, keeping the highlight on the same object.
     fn refresh(&mut self) {
         let now = jiff::Timestamp::now().as_second();
@@ -330,17 +327,16 @@ impl Issues {
 
     /// What is missing from the list, if anything is: it must never pass for a clean bill.
     fn gaps(&self) -> Option<String> {
-        let failed: Vec<String> = self
+        let failed: Vec<(&str, String)> = self
             .sources
             .iter()
-            .filter_map(|s| {
-                let error = s.watch.error()?;
-                let error = sanitize::clean(&tidy_error(&error));
-                Some(format!("{} ({error})", s.plural))
-            })
+            .filter_map(|s| Some((s.plural, s.watch.error()?)))
             .collect();
-        if !failed.is_empty() {
-            return Some(format!("cannot list {}", failed.join(", ")));
+        if let Some((_, first)) = failed.first() {
+            // every name first: one long error must not push the others off the line
+            let names: Vec<&str> = failed.iter().map(|(plural, _)| *plural).collect();
+            let error = sanitize::clean(&tidy_error(first));
+            return Some(format!("cannot list {} ({error})", names.join(", ")));
         }
         let loading: Vec<&str> = self
             .sources
@@ -467,7 +463,8 @@ mod tests {
         };
         assert_eq!(set(3, 3, 3), None);
         assert_eq!(set(2, 1, 3), None, "rolling");
-        assert_eq!(set(2, 3, 3).unwrap().0, "2/3 ready");
+        assert_eq!(set(2, 3, 3), None, "the unready pod has its own row");
+        assert_eq!(set(2, 3, 2).unwrap().0, "2/3 ready");
         assert_eq!(set(0, 0, 0).unwrap().0, "0/3 ready", "cannot create pods");
         let j: Job = parse(
             r#"{"status": {"conditions": [{"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}]}}"#,

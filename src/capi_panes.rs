@@ -2,7 +2,7 @@
 //! ClusterClass, KubeadmControlPlane and KubeadmConfig. Infrastructure kinds stay generic.
 
 use crate::net_panes::{Hop, target};
-use crate::ops_panes::{arr, conditions};
+use crate::ops_panes::arr;
 use crate::panes::{Pane, lines, num, ratio, text};
 use crate::resources::ResourceInfo;
 use crate::{created_text, field, status_span};
@@ -482,23 +482,8 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
             rows.push(field(label, Span::styled(t, red)));
         }
     }
-    rows.extend(capi_conditions(o));
     rows.push(field("Created", Span::raw(created_text(&o.metadata))));
     rows
-}
-
-/// Conditions of the v1beta1 shape through the shared renderer; a v1beta2-only object is shown
-/// by moving its conditions to the place that renderer reads.
-fn capi_conditions(o: &DynamicObject) -> Vec<Line<'static>> {
-    if o.data["status"]["conditions"]
-        .as_array()
-        .is_some_and(|a| !a.is_empty())
-    {
-        return conditions(o);
-    }
-    let mut copy = o.clone();
-    copy.data["status"]["conditions"] = o.data["status"]["v1beta2"]["conditions"].clone();
-    conditions(&copy)
 }
 
 // ---- hops ----------------------------------------------------------------------------------
@@ -650,11 +635,7 @@ mod tests {
         );
         assert_eq!(status(Pane::Cluster, &o), "Ready");
         assert_eq!(texts(Pane::Cluster, &o)[4], "True");
-        let t: String = info_rows(Pane::Cluster, &o)
-            .iter()
-            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
-            .collect();
-        assert!(t.contains("Available"), "{t}");
+        assert_eq!(crate::events::conditions(&o).len(), 1);
     }
 
     #[test]
