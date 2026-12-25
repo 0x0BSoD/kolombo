@@ -62,6 +62,9 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   start later (a rollout) join automatically. `p` shows the previous (crashed) instance, `/` searches.
 - **Shell** (`Ctrl+s` on a pod or container): `bash`, or `sh` when the container has no `bash`. Runs
   `kubectl exec`; exit the shell to come back.
+- **Debug container** (`D` on a pod or container), for images with no shell: runs `kubectl debug` with
+  the image you name (default `busybox`), sharing the chosen container's processes. An ephemeral
+  container cannot be removed again until the pod is deleted.
 - **YAML pane** with highlighting, folding, vim keys, visual selection and copy. On a Secret, `x` decodes
   `data`; copying then puts the plain value on the clipboard.
 - **Edit in `$EDITOR`**, delete with confirmation, create namespaces. If an edit cannot be saved (bad YAML,
@@ -74,7 +77,7 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
 
 - A recent stable Rust toolchain (edition 2024) to build from source.
 - A reachable cluster and a kubeconfig.
-- `kubectl` in `PATH` for the pod shell.
+- `kubectl` in `PATH` for the pod shell and debug containers.
 - [metrics-server](https://github.com/kubernetes-sigs/metrics-server) is optional. Without it the
   usage columns and graphs stay empty and the list says `metrics n/a`.
 - A system clipboard for copying from the YAML pane (`arboard`).
@@ -91,7 +94,7 @@ Run the tests with `cargo test`.
 
 Options: `-n NAMESPACE` starts in a namespace, a resource name or alias starts on that list, and
 `--readonly` refuses every action that changes the cluster (delete, create, scale, restart, edit,
-cordon, drain, shell). The header shows a `READ-ONLY` badge. Port forwards still work.
+cordon, drain, shell, debug). The header shows a `READ-ONLY` badge. Port forwards still work.
 `--debug` prints the connection steps (context, server, auth plugin, server version) to stderr before
 the UI opens; if startup hangs, the last line shows where.
 

@@ -958,6 +958,7 @@ const POD_HINTS: Hints = &[
     ("e", "edit"),
     ("y", "yaml"),
     ("^s", "shell"),
+    ("D", "debug"),
     ("Space", "select"),
     ("^d", "delete"),
     ("< >", "sort column"),
@@ -979,6 +980,7 @@ const POD_DETAILS_HINTS: Hints = &[
     ("e", "edit"),
     ("y", "yaml"),
     ("^s", "shell"),
+    ("D", "debug"),
     ("^d", "delete"),
     ("Esc", "back"),
 ];
@@ -987,6 +989,7 @@ const CONTAINER_HINTS: Hints = &[
     ("l", "logs"),
     ("y", "yaml"),
     ("^s", "shell"),
+    ("D", "debug"),
     ("Esc", "back"),
 ];
 const LOG_HINTS: Hints = &[
@@ -2017,10 +2020,26 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Set by `--readonly`: every action that changes the cluster is refused.
+#[cfg(not(test))]
 static READONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// one flag per test thread, or a test of read-only mode would refuse another test's changes
+#[cfg(test)]
+thread_local! {
+    static READONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn set_readonly(on: bool) {
+    #[cfg(not(test))]
+    READONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    READONLY.set(on);
+}
 
 fn readonly() -> bool {
-    READONLY.load(std::sync::atomic::Ordering::Relaxed)
+    #[cfg(not(test))]
+    return READONLY.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    return READONLY.get();
 }
 
 /// Set by `--debug`: startup steps go to stderr. Cleared before the TUI takes the terminal.
@@ -2075,7 +2094,7 @@ fn parse_args(
         } else if let Some(v) = a.strip_prefix("--namespace=") {
             namespace = Some(v.to_string());
         } else if a == "--readonly" || a == "--read-only" {
-            READONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+            set_readonly(true);
         } else if a == "--debug" {
             DEBUG.store(true, std::sync::atomic::Ordering::Relaxed);
         } else if a.starts_with('-') {
@@ -2316,6 +2335,12 @@ enum Modal {
         to: history::Revision,
         yes: bool,
     },
+    Debug {
+        pod: String,
+        containers: Vec<String>,
+        sel: usize, // the container to debug
+        image: String,
+    },
     Notice(String), // stays until dismissed
     Contexts {
         query: String,
@@ -2438,6 +2463,30 @@ fn render_modal(
 ) {
     match modal {
         Modal::PortForward(dialog) => dialog.render(frame),
+        Modal::Debug {
+            pod,
+            containers,
+            sel,
+            image,
+        } => {
+            let area = frame
+                .area()
+                .centered(Constraint::Percentage(60), Constraint::Length(7));
+            frame.render_widget(Clear, area);
+            let target = containers.get(*sel).map_or("", String::as_str);
+            let lines = vec![
+                Line::from(format!("Image: {image}▏")),
+                Line::from(format!("Target container: {target}  (↑/↓)")),
+                Line::raw(""),
+                Line::styled(
+                    "It cannot be removed again until the pod is deleted.",
+                    Style::new().fg(Color::Yellow),
+                ),
+                Line::styled("Enter adds it, Esc cancels.", Style::new().fg(theme::DIM)),
+            ];
+            let block = Block::bordered().title(format!(" Debug {pod} "));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Modal::Delete { names, kind, yes } => {
             let area = frame
                 .area()
@@ -3639,6 +3688,11 @@ enum Flow {
         pod: String,
         container: String,
     },
+    Debug {
+        pod: String,
+        container: String,
+        image: String,
+    },
 }
 
 /// Which store the object to edit is in.
@@ -3894,6 +3948,28 @@ impl<'a> App<'a> {
             Ok(path) => format!("saved to {}", path.display()),
             Err(e) => format!("save failed: {e}"),
         };
+    }
+
+    /// `D`: ask for the image of a debug container, next to `container` or one of the pod's.
+    fn ask_debug(&mut self, pod: String, container: Option<String>) {
+        if readonly() {
+            self.message = "read-only mode: debugging is disabled".into();
+            return;
+        }
+        let Some(object) = views::pods(&self.stack).and_then(|p| find_in(&p.store, &pod)) else {
+            return;
+        };
+        let containers = container_names(&object);
+        let wanted = container.or_else(|| default_container(&object).map(|c| c.name.clone()));
+        let sel = wanted
+            .and_then(|w| containers.iter().position(|c| *c == w))
+            .unwrap_or(0);
+        self.modal = Some(Modal::Debug {
+            pod,
+            containers,
+            sel,
+            image: "busybox".into(),
+        });
     }
 
     /// Open the `:` popup.
@@ -4592,6 +4668,40 @@ impl<'a> App<'a> {
                     }
                     _ => Some(Modal::ArgoSync { key: k, yes }),
                 },
+                Modal::Debug {
+                    pod,
+                    containers,
+                    mut sel,
+                    mut image,
+                } => {
+                    match key.code {
+                        KeyCode::Esc => return None,
+                        KeyCode::Enter if !image.is_empty() => {
+                            let container = containers.get(sel).cloned()?;
+                            return Some(Flow::Debug {
+                                pod,
+                                container,
+                                image,
+                            });
+                        }
+                        KeyCode::Up => sel = sel.saturating_sub(1),
+                        KeyCode::Down | KeyCode::Tab => {
+                            sel = (sel + 1).min(containers.len().saturating_sub(1))
+                        }
+                        KeyCode::Backspace => {
+                            image.pop();
+                        }
+                        // no image reference has spaces
+                        KeyCode::Char(c) if !ctrl && !c.is_whitespace() => image.push(c),
+                        _ => {}
+                    }
+                    Some(Modal::Debug {
+                        pod,
+                        containers,
+                        sel,
+                        image,
+                    })
+                }
                 Modal::Notice(text) => match key.code {
                     KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => None,
                     _ => Some(Modal::Notice(text)),
@@ -5346,6 +5456,7 @@ impl<'a> App<'a> {
         let mut forward_target: Option<String> = None;
         let mut shell_target: Option<(String, Option<String>)> = None; // (pod, this container)
         let mut quit = false;
+        let mut debug_target: Option<(String, Option<String>)> = None; // (pod, this container)
         let mut open_dashboard = false;
         let mut open_yaml: Option<YamlView> = None;
         let Some(View::Listing(level)) = self.stack.last_mut() else {
@@ -5366,6 +5477,13 @@ impl<'a> App<'a> {
                 }
                 KeyCode::Char('s') if ctrl => {
                     shell_target = level
+                        .viewing
+                        .clone()
+                        .zip(level.cview.clone())
+                        .map(|(pod, (c, _))| (pod, Some(c)));
+                }
+                KeyCode::Char('D') => {
+                    debug_target = level
                         .viewing
                         .clone()
                         .zip(level.cview.clone())
@@ -5431,6 +5549,9 @@ impl<'a> App<'a> {
                     logs_target = level.viewing.clone().map(|p| (p, None))
                 }
                 KeyCode::Char('f') if ctrl && in_pods => forward_target = level.viewing.clone(),
+                KeyCode::Char('D') if in_pods => {
+                    debug_target = level.viewing.clone().map(|p| (p, None));
+                }
                 KeyCode::Char('y') => yaml_target = level.viewing.clone(),
                 _ => {}
             }
@@ -5483,6 +5604,9 @@ impl<'a> App<'a> {
                     });
                 }
                 KeyCode::Char('f') if ctrl && in_pods => forward_target = selected.clone(),
+                KeyCode::Char('D') if in_pods => {
+                    debug_target = selected.clone().map(|p| (p, None));
+                }
                 KeyCode::Char('s') if ctrl && in_pods => {
                     shell_target = selected.clone().map(|p| (p, None));
                 }
@@ -5542,6 +5666,9 @@ impl<'a> App<'a> {
         }
 
         self.stack.extend(open_yaml.map(View::Yaml));
+        if let Some((pod, container)) = debug_target {
+            self.ask_debug(pod, container);
+        }
         if quit {
             return self.quit();
         }
@@ -5677,6 +5804,11 @@ fn run_app(
             None => {}
             Some(Flow::Exit(exit)) => return Ok(exit),
             Some(Flow::Shell { pod, container }) => app.shell(terminal, &pod, &container),
+            Some(Flow::Debug {
+                pod,
+                container,
+                image,
+            }) => app.debug(terminal, &pod, &container, &image),
             Some(Flow::Edit(target, name)) => app.edit(terminal, target, &name),
         }
     }
@@ -5693,6 +5825,26 @@ impl App<'_> {
             container,
             &mut self.message,
         );
+    }
+
+    fn debug(&mut self, terminal: &mut DefaultTerminal, key: &str, container: &str, image: &str) {
+        // the popup is not opened in read-only mode; this is the second lock on the same door
+        if readonly() {
+            return;
+        }
+        let Some(pod) = views::pods(&self.stack).and_then(|p| find_in(&p.store, key)) else {
+            return;
+        };
+        let context = &self.info.context;
+        let target = shell::Target {
+            context: (context != NO_CONTEXT).then_some(context),
+            namespace: &pod.namespace().unwrap_or_default(),
+            pod: &pod.name_any(),
+            container,
+        };
+        if let Err(e) = shell::debug(terminal, &target, image) {
+            self.message = format!("debug failed: {e}");
+        }
     }
 
     fn edit(&mut self, terminal: &mut DefaultTerminal, target: EditTarget, name: &str) {
@@ -6377,7 +6529,7 @@ mod tests {
             },
         );
         let done = rx.try_recv().unwrap();
-        READONLY.store(false, std::sync::atomic::Ordering::Relaxed);
+        set_readonly(false);
         assert!(done.message.unwrap().contains("read-only mode"));
         assert!(
             activity.status(0).is_none(),

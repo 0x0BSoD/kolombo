@@ -33,6 +33,36 @@ fn spawn_error(e: std::io::Error) -> String {
     }
 }
 
+/// An ephemeral container next to `t.container`, sharing its process namespace.
+fn debug_args(t: &Target, image: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(context) = t.context {
+        args.extend(["--context".to_string(), context.to_string()]);
+    }
+    args.extend(["debug", "-it", "-n", t.namespace, t.pod].map(String::from));
+    // joined with `=`, so that an image cannot be read as another option
+    args.push(format!("--image={image}"));
+    args.push(format!("--target={}", t.container));
+    args
+}
+
+/// Hand the terminal to `kubectl debug`, and take it back when its container's shell ends.
+pub fn debug(terminal: &mut DefaultTerminal, t: &Target, image: &str) -> Result<(), String> {
+    ratatui::restore();
+    println!("adding a debug container to {}…", t.pod);
+    let status = Command::new("kubectl")
+        .args(debug_args(t, image))
+        .status()
+        .map_err(spawn_error);
+    if !status.as_ref().is_ok_and(|s| s.success()) {
+        // or what kubectl said is gone before it can be read
+        println!("press Enter to return");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+    *terminal = ratatui::init();
+    status.map(drop)
+}
+
 /// The first shell the container can run.
 fn probe(t: &Target) -> Result<&'static str, String> {
     let mut error = String::new();
@@ -78,6 +108,20 @@ pub fn open(terminal: &mut DefaultTerminal, t: &Target) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_args_target_the_container_and_keep_the_image_one_argument() {
+        let t = Target {
+            context: Some("prod"),
+            namespace: "ns",
+            pod: "p",
+            container: "c",
+        };
+        assert_eq!(
+            debug_args(&t, "-x").join(" "),
+            "--context prod debug -it -n ns p --image=-x --target=c"
+        );
+    }
 
     #[test]
     fn exec_args_pin_the_context_when_there_is_one() {

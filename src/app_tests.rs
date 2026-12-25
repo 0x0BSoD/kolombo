@@ -762,3 +762,29 @@ fn ctrl_s_saves_yaml_and_logs_but_not_while_searching() {
         std::fs::remove_dir_all(&dir).unwrap();
     });
 }
+
+#[test]
+fn a_debug_container_is_asked_for_and_refused_in_read_only_mode() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        set_readonly(true);
+        h.key(KeyCode::Char('D'));
+        assert!(h.app.modal.is_none());
+        assert!(h.snap.status.contains("read-only"), "{}", h.snap.status);
+        set_readonly(false);
+        h.key(KeyCode::Char('D'));
+        assert!(
+            h.screen().contains("until the pod is deleted"),
+            "{}",
+            h.screen()
+        );
+        h.text("-dbg");
+        let flow = h.press(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            flow,
+            Some(Flow::Debug { container, image, .. }) if container == "c" && image == "busybox-dbg"
+        ));
+    });
+}
