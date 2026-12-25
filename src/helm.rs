@@ -83,6 +83,67 @@ fn revision_label(s: &Secret) -> u32 {
         .unwrap_or(0)
 }
 
+/// All revisions of one release, newest first.
+fn revisions(secrets: &[Secret], namespace: &str, name: &str) -> Vec<Release> {
+    let mut out: Vec<Release> = secrets
+        .iter()
+        .filter(|s| {
+            s.namespace().as_deref() == Some(namespace)
+                && s.labels().get("name").is_some_and(|n| n == name)
+        })
+        .filter_map(release_from)
+        .collect();
+    out.sort_by_key(|r| std::cmp::Reverse(r.revision));
+    out
+}
+
+fn rollback_args(context: Option<&str>, namespace: &str, name: &str, revision: u32) -> Vec<String> {
+    let mut args = vec![
+        "rollback".to_string(),
+        "--namespace".into(),
+        namespace.into(),
+    ];
+    if let Some(context) = context {
+        args.extend(["--kube-context".into(), context.into()]);
+    }
+    // after `--` nothing is read as an option
+    args.extend(["--".into(), name.into(), revision.to_string()]);
+    args
+}
+
+/// `helm rollback`, so that hooks and the release record are Helm's own work.
+pub async fn rollback(
+    context: Option<String>,
+    namespace: String,
+    name: String,
+    revision: u32,
+) -> String {
+    let args = rollback_args(context.as_deref(), &namespace, &name, revision);
+    let run = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("helm")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+    });
+    match run.await {
+        Ok(Ok(out)) if out.status.success() => {
+            format!("{name} rolled back to revision {revision}")
+        }
+        Ok(Ok(out)) => {
+            let error = String::from_utf8_lossy(&out.stderr);
+            format!(
+                "rollback of {name} failed: {}",
+                crate::sanitize::clean(error.trim())
+            )
+        }
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            "rollback failed: helm not found in PATH".into()
+        }
+        Ok(Err(e)) => format!("rollback failed: cannot run helm: {e}"),
+        Err(e) => format!("rollback failed: {e}"),
+    }
+}
+
 /// Say what to do about a refused listing, instead of showing the bare API error.
 fn list_error(e: &kube::Error, namespace: Option<&str>) -> String {
     match (e, namespace) {
@@ -122,6 +183,7 @@ struct Snapshot {
     ready: bool,
     error: Option<String>,
     releases: Vec<Release>,
+    secrets: Arc<Vec<Secret>>, // every revision, decoded only when a history is opened
 }
 
 fn status_color(s: &str) -> Color {
@@ -138,6 +200,11 @@ pub enum Act {
     Command,
     Tree(Source),
     Values(String, Value), // release name, the user-supplied values as JSON
+    Rollback {
+        namespace: String,
+        name: String,
+        revision: u32,
+    },
 }
 
 pub struct HelmView {
@@ -145,6 +212,7 @@ pub struct HelmView {
     task: tokio::task::JoinHandle<()>,
     table: TableState,
     selected: Option<(String, String)>, // (namespace, name): the highlight survives a refresh
+    history: Option<(Vec<Release>, TableState)>, // `H`: revisions of the highlighted release
 }
 
 impl Drop for HelmView {
@@ -173,17 +241,23 @@ impl HelmView {
                 }
                 *out.lock().unwrap() = match found {
                     // decoding gunzips every newest revision: keep it off the UI thread
-                    Ok(list) => Snapshot {
-                        ready: true,
-                        error: None,
-                        releases: tokio::task::spawn_blocking(move || latest(&list.items))
-                            .await
-                            .unwrap_or_default(),
-                    },
+                    Ok(list) => {
+                        let secrets = Arc::new(list.items);
+                        let decode = secrets.clone();
+                        Snapshot {
+                            ready: true,
+                            error: None,
+                            releases: tokio::task::spawn_blocking(move || latest(&decode))
+                                .await
+                                .unwrap_or_default(),
+                            secrets,
+                        }
+                    }
                     Err(e) => Snapshot {
                         ready: true,
                         error: Some(list_error(&e, namespace.as_deref())),
                         releases: vec![],
+                        secrets: Arc::default(),
                     },
                 };
                 tokio::time::sleep(Duration::from_secs(crate::POLL_SECS)).await;
@@ -194,7 +268,12 @@ impl HelmView {
             task,
             table: TableState::default(),
             selected: None,
+            history: None,
         }
+    }
+
+    pub fn in_history(&self) -> bool {
+        self.history.is_some()
     }
 
     fn index(&self, rels: &[Release]) -> usize {
@@ -211,8 +290,51 @@ impl HelmView {
         self.selected = rels.get(to).map(|r| (r.ns.clone(), r.name.clone()));
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> Option<Act> {
+    fn history_key(&mut self, key: KeyEvent) -> Option<Act> {
+        let (revisions, table) = self.history.as_mut()?;
+        let last = revisions.len().saturating_sub(1);
+        let at = table.selected().unwrap_or(0).min(last);
         match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.history = None,
+            KeyCode::Char(':') => return Some(Act::Command),
+            KeyCode::Char('j') | KeyCode::Down => table.select(Some((at + 1).min(last))),
+            KeyCode::Char('k') | KeyCode::Up => table.select(Some(at.saturating_sub(1))),
+            KeyCode::Char('g') => table.select(Some(0)),
+            KeyCode::Char('G') => table.select(Some(last)),
+            // the first row is the revision in place
+            KeyCode::Enter if at > 0 => {
+                let r = &revisions[at];
+                let act = Act::Rollback {
+                    namespace: r.ns.clone(),
+                    name: r.name.clone(),
+                    revision: r.revision,
+                };
+                return Some(act);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Back to the list, where the outcome of a rollback shows up.
+    pub fn close_history(&mut self) {
+        self.history = None;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<Act> {
+        if self.history.is_some() {
+            return self.history_key(key);
+        }
+        match key.code {
+            KeyCode::Char('H') => {
+                let (rels, secrets) = {
+                    let s = self.snap.lock().unwrap();
+                    (s.releases.clone(), s.secrets.clone())
+                };
+                let r = rels.get(self.index(&rels))?;
+                let found = revisions(&secrets, &r.ns, &r.name);
+                self.history = Some((found, TableState::default().with_selected(Some(0))));
+            }
             KeyCode::Esc | KeyCode::Char('q') => return Some(Act::Close),
             KeyCode::Char(':') => return Some(Act::Command),
             KeyCode::Char('j') | KeyCode::Down => self.step(1),
@@ -250,6 +372,45 @@ impl HelmView {
             return crate::spinner::render(frame, area, "loading helm releases…");
         }
         let now = jiff::Timestamp::now().as_second();
+        if let Some((revisions, table)) = &mut self.history {
+            let rows = revisions.iter().enumerate().map(|(i, r)| {
+                Row::new(vec![
+                    Cell::from(r.revision.to_string()),
+                    Cell::from(Span::styled(
+                        r.status.clone(),
+                        Style::new().fg(status_color(&r.status)),
+                    )),
+                    Cell::from(r.chart.clone()),
+                    Cell::from(r.app_version.clone()),
+                    Cell::from(crate::format_age(now - r.updated)),
+                    Cell::from(if i == 0 { "current" } else { "" }),
+                ])
+            });
+            let widths = [
+                Constraint::Length(4),
+                Constraint::Length(16),
+                Constraint::Fill(2),
+                Constraint::Length(14),
+                Constraint::Length(7),
+                Constraint::Length(7),
+            ];
+            let of = revisions.first().map_or(String::new(), |r| {
+                crate::sanitize::clean(&format!("{}/{}", r.ns, r.name))
+            });
+            let mut block = Block::bordered()
+                .border_style(dim)
+                .title(format!(" History of {of} "));
+            if !status.is_empty() {
+                block = block.title_bottom(Line::from(format!(" {status} ")).right_aligned());
+            }
+            let shown = Table::new(rows, widths)
+                .header(
+                    Row::new(["REV", "STATUS", "CHART", "APP VERSION", "UPDATED", ""]).style(dim),
+                )
+                .block(block)
+                .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+            return frame.render_stateful_widget(shown, area, table);
+        }
         let rows: Vec<Row> = releases
             .iter()
             .map(|r| {
@@ -366,5 +527,46 @@ mod tests {
         assert!(list_error(&forbidden(403), None).contains("pick a namespace"));
         assert!(list_error(&forbidden(403), Some("a")).contains("namespace a"));
         assert!(!list_error(&forbidden(500), None).contains("pick a namespace"));
+    }
+
+    #[test]
+    fn history_lists_every_revision_and_offers_only_older_ones() {
+        let secrets = vec![
+            secret("shop", "shop", 1, "superseded", "1.0.0"),
+            secret("shop", "shop", 2, "deployed", "1.1.0"),
+            secret("shop", "other", 7, "deployed", "1.0.0"),
+        ];
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut view = HelmView {
+            snap: Arc::new(Mutex::new(Snapshot {
+                ready: true,
+                error: None,
+                releases: latest(&secrets),
+                secrets: Arc::new(secrets),
+            })),
+            task: rt.spawn(async {}),
+            table: TableState::default(),
+            selected: Some(("shop".into(), "shop".into())),
+            history: None,
+        };
+        let press = |view: &mut HelmView, code| view.handle_key(KeyEvent::from(code));
+        press(&mut view, KeyCode::Char('H'));
+        assert!(
+            press(&mut view, KeyCode::Enter).is_none(),
+            "current revision"
+        );
+        press(&mut view, KeyCode::Char('j'));
+        assert!(matches!(
+            press(&mut view, KeyCode::Enter),
+            Some(Act::Rollback { revision: 1, name, .. }) if name == "shop"
+        ));
+        press(&mut view, KeyCode::Esc);
+        assert!(!view.in_history());
+        assert_eq!(
+            rollback_args(Some("prod"), "shop", "-x", 1).join(" "),
+            "rollback --namespace shop --kube-context prod -- -x 1"
+        );
     }
 }

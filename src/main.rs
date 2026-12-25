@@ -876,6 +876,7 @@ const TREE_HINTS: Hints = &[
 ];
 const HELM_HINTS: Hints = &[
     ("Enter", "resource tree"),
+    ("H", "history"),
     ("y", "values"),
     ("j/k", "move"),
     (":", "resource"),
@@ -2370,6 +2371,12 @@ enum Modal {
         plugins: Vec<config::Plugin>,
         sel: usize,
     },
+    HelmRollback {
+        namespace: String,
+        name: String,
+        revision: u32,
+        yes: bool,
+    },
     Notice(String), // stays until dismissed
     Contexts {
         query: String,
@@ -2956,6 +2963,20 @@ fn render_modal(
             } else {
                 "server-side apply, as previewed"
             },
+            *yes,
+        ),
+        Modal::HelmRollback {
+            namespace,
+            name,
+            revision,
+            yes,
+        } => render_confirm(
+            frame,
+            " Roll back (y/n, Enter) ",
+            sanitize::clean(&format!(
+                "Roll release {namespace}/{name} back to revision {revision}?"
+            )),
+            "runs `helm rollback`, hooks included",
             *yes,
         ),
         Modal::Rollback { of, to, yes } => render_confirm(
@@ -4850,6 +4871,39 @@ impl<'a> App<'a> {
                         sel,
                     })
                 }
+                Modal::HelmRollback {
+                    namespace,
+                    name,
+                    revision,
+                    yes,
+                } => match key.code {
+                    code if code == KeyCode::Char('y') || (code == KeyCode::Enter && yes) => {
+                        if let Some(View::Helm(view)) = self.stack.last_mut() {
+                            view.close_history();
+                        }
+                        let context = &self.info.context;
+                        let context = (context != NO_CONTEXT).then(|| context.clone());
+                        let label = format!("rolling back {name}");
+                        let work = helm::rollback(context, namespace, name, revision);
+                        spawn_op(rt, tx, self.activity, label, work);
+                        None
+                    }
+                    KeyCode::Char('n') | KeyCode::Enter | KeyCode::Esc => None,
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::Char('h' | 'l') => {
+                        Some(Modal::HelmRollback {
+                            namespace,
+                            name,
+                            revision,
+                            yes: !yes,
+                        })
+                    }
+                    _ => Some(Modal::HelmRollback {
+                        namespace,
+                        name,
+                        revision,
+                        yes,
+                    }),
+                },
                 Modal::ApplyFile(mut path) => match key.code {
                     KeyCode::Enter if !path.is_empty() => {
                         self.open_apply(&path);
@@ -5385,6 +5439,22 @@ impl<'a> App<'a> {
                         self.stack.push(View::Dashboard(dashboard));
                     }
                     Some(helm::Act::Command) => self.command(),
+                    Some(helm::Act::Rollback {
+                        namespace,
+                        name,
+                        revision,
+                    }) => {
+                        if readonly() {
+                            self.message = "read-only mode: rollback is disabled".into();
+                        } else {
+                            self.modal = Some(Modal::HelmRollback {
+                                namespace,
+                                name,
+                                revision,
+                                yes: false,
+                            });
+                        }
+                    }
                     Some(helm::Act::Tree(src)) => {
                         let tree = tree_view::TreeView::open(rt, client, src);
                         self.stack.push(View::Tree(tree));

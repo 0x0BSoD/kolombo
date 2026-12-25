@@ -208,6 +208,7 @@ pub fn hints(stack: &[View]) -> Hints {
     match stack.last() {
         Some(View::PortForwards(_)) => PF_HINTS,
         Some(View::Tree(_)) => TREE_HINTS,
+        Some(View::Helm(h)) if h.in_history() => HISTORY_HINTS,
         Some(View::Helm(_)) => HELM_HINTS,
         Some(View::Dashboard(_)) => DASHBOARD_HINTS,
         Some(View::Issues(_)) => ISSUE_HINTS,
