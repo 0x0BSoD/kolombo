@@ -150,8 +150,9 @@ Missing fields fall back to defaults and a damaged file is ignored, so it is saf
 - Drain deletes pods. `Force` together with `Disable eviction` bypasses every safety check.
 - A node's pod count needs a watch on every pod in the cluster, which is heavy on very large
   clusters. It only runs while the node list is open.
-- The generic list shows only columns every object has (name, a guessed status, age, labels), not
-  the per-type printer columns that `kubectl get` shows.
+- A type without a view of its own shows the server's printer columns, as `kubectl get` does. They
+  are fetched as a second list, at most every 5 seconds and only after objects change. If the server
+  does not send them, the list shows name, a guessed status, age and labels.
 - A kept edit file is mode `0600` in the temp directory. After a failed Secret edit it holds the secret; delete
   it when you are done.
 - A drain or other change keeps running when you switch context, and stops half done if you quit.

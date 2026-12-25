@@ -7,6 +7,9 @@ const POD: &str = r#"{"metadata": {"name": "web-1", "namespace": "apps", "labels
 const DEPLOYMENT: &str = r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "apps"}, "spec": {"selector": {"matchLabels": {"app": "web"}}}, "status": {"conditions": [{"type": "Available", "status": "False", "reason": "MinimumReplicasUnavailable", "message": "not enough replicas"}]}}"#;
 const EVENT: &str = r#"{"metadata": {"name": "web.1", "namespace": "apps"}, "involvedObject": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}, "type": "Warning", "reason": "FailedCreate", "message": "quota exceeded"}"#;
 
+const WIDGET: &str = r#"{"apiVersion": "example.com/v1", "kind": "Widget", "metadata": {"name": "gear", "namespace": "apps"}}"#;
+const TABLE: &str = r#"{"kind": "Table", "columnDefinitions": [{"name": "Name", "priority": 0}, {"name": "Teeth", "priority": 0}], "rows": [{"cells": ["gear", "seventeen"], "object": {"metadata": {"name": "gear", "namespace": "apps"}}}]}"#;
+
 /// Namespaces, one pod, one deployment and enough discovery for `:`. Deletes never answer.
 fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)> {
     move |uri: &str| {
@@ -36,9 +39,18 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
             ),
             "/apis" => Some((
                 200,
-                r#"{"kind": "APIGroupList", "groups": [{"name": "apps", "versions": [{"groupVersion": "apps/v1", "version": "v1"}]}]}"#.into(),
+                r#"{"kind": "APIGroupList", "groups": [{"name": "apps", "versions": [{"groupVersion": "apps/v1", "version": "v1"}]}, {"name": "example.com", "versions": [{"groupVersion": "example.com/v1", "version": "v1"}]}]}"#.into(),
             )),
             "/apis/apps/v1" => resources("apps/v1", &resource("deployments", "Deployment", "deploy")),
+            "/apis/example.com/v1" => resources(
+                "example.com/v1",
+                &resource("widgets", "Widget", "wg"),
+            ),
+            // the watcher pages its list; the printer columns are asked for without
+            p if p.ends_with("/widgets") && uri.contains("limit=") => {
+                Some(crate::fake::list("Widget", &[WIDGET]))
+            }
+            p if p.ends_with("/widgets") => Some((200, TABLE.into())),
             "/api/v1/namespaces" => Some(crate::fake::list(
                 "Namespace",
                 &[r#"{"metadata": {"name": "apps"}, "status": {"phase": "Active"}}"#],
@@ -463,5 +475,24 @@ fn details_of_any_object_show_its_conditions_and_events() {
         for text in ["quota exceeded", "FailedCreate", "not enough replicas"] {
             assert!(h.screen().contains(text), "{text}: {}", h.screen());
         }
+    });
+}
+
+#[test]
+fn a_type_without_a_pane_shows_the_servers_columns() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("wg");
+        h.row("gear");
+        h.until("the columns", |app, _| {
+            views::generic(&app.stack).is_some_and(|g| g.has_columns())
+        });
+        h.frame();
+        assert!(
+            h.screen().contains("TEETH") || h.screen().contains("Teeth"),
+            "{}",
+            h.screen()
+        );
+        assert!(h.screen().contains("seventeen"), "{}", h.screen());
     });
 }

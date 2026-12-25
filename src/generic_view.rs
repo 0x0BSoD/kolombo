@@ -2,6 +2,7 @@
 //! the columns are the ones every object has: name, a guessed status, age and labels.
 
 use crate::resources::ResourceInfo;
+use crate::table::{Printer, Table as PrintedTable};
 use crate::{
     ARGO_HINTS, ARGO_HINTS_NS, CRONJOB_HINTS, CRONJOB_HINTS_NS, Details, GENERIC_DETAILS_HINTS,
     GENERIC_DETAILS_HINTS_NS, GENERIC_HINTS, GENERIC_HINTS_NS, HOP_HINTS, HOP_HINTS_NS, Hints,
@@ -23,6 +24,7 @@ use kube::{
     core::{ApiResource, DynamicObject, GroupVersionKind},
     runtime::{reflector, reflector::Store, watcher},
 };
+use ratatui::style::Color;
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -115,6 +117,7 @@ pub struct GenericView {
     viewing: Option<String>,
     rt: tokio::runtime::Handle,
     events: Option<EventWatch>, // of the object in the details view
+    printer: Option<Printer>,   // the server's columns, for a type without a pane
     yaml: Option<YamlView>,
     pub typing: bool,
     pub filter: Option<Filter>,     // set when this list is a drill-down
@@ -282,6 +285,8 @@ impl GenericView {
         } else {
             (None, None)
         };
+        let printer =
+            (panes::kind_of(&info).is_none() && !nodes::is_nodes(&info)).then(Printer::default);
         Self {
             info,
             scope,
@@ -298,6 +303,7 @@ impl GenericView {
             viewing: None,
             rt: rt.clone(),
             events: None,
+            printer,
             yaml: None,
             typing: false,
             filter: None,
@@ -314,6 +320,11 @@ impl GenericView {
                 None => Api::all_with(self.client.clone(), &self.resource),
             },
         }
+    }
+
+    #[cfg(test)]
+    pub fn has_columns(&self) -> bool {
+        self.table().is_some()
     }
 
     #[cfg(test)]
@@ -337,18 +348,36 @@ impl GenericView {
             .map(nodes::pod_counts)
             .or_else(|| nodes::is_nodes(&self.info).then(HashMap::new));
         let keep = |o: &&Arc<DynamicObject>| self.filter.as_ref().is_none_or(|f| (f.keep)(o));
+        let table = self.table();
+        // the server's own status column says it better than our guess
+        let has_status = table
+            .as_ref()
+            .is_some_and(|t| t.titles.iter().any(|title| title == "Status"));
         self.store
             .state()
             .iter()
             .filter(keep)
             .map(|o| {
-                let item = dyn_item(o, all, counts.as_ref(), panes::kind_of(&self.info));
+                let mut item = dyn_item(o, all, counts.as_ref(), panes::kind_of(&self.info));
+                if let Some(t) = &table {
+                    let cells = t.cells(&o.namespace().unwrap_or_default(), &o.name_any());
+                    item.extra = Some(cells.into_iter().map(|c| (c, Color::Reset)).collect());
+                }
+                if has_status {
+                    item.status.clear();
+                }
                 Item {
                     forwarded: self.forwarded.contains(&item.name),
                     ..item
                 }
             })
             .collect()
+    }
+
+    /// The printer columns, once the server has sent some.
+    fn table(&self) -> Option<Arc<PrintedTable>> {
+        let table = self.printer.as_ref()?.table();
+        (!table.titles.is_empty()).then_some(table)
     }
 
     fn all(&self) -> bool {
@@ -452,6 +481,12 @@ impl GenericView {
         self.list.waiting = !self.watch.listed();
         self.list.prune(&items);
         self.follow_events();
+        if let Some(printer) = &mut self.printer
+            && self.watch.listed()
+        {
+            let (rt, client, scope) = (&self.rt, &self.client, self.scope.as_deref());
+            printer.follow(rt, client, &self.resource, scope, &self.store.state());
+        }
         if let Some(y) = &mut self.yaml {
             y.render(frame, area, status);
             return;
@@ -486,9 +521,11 @@ impl GenericView {
         let matcher = SkimMatcherV2::default();
         let visible = visible_items(&items, &self.list, &matcher);
         let snapshot = self.usage.as_ref().map(|u| u.lock().unwrap().clone());
-        let kind = match (snapshot.as_ref(), panes::kind_of(&self.info)) {
-            (Some(m), _) => ListKind::Nodes(m),
-            (None, Some(w)) => ListKind::Pane(w),
+        let table = self.table();
+        let kind = match (snapshot.as_ref(), panes::kind_of(&self.info), &table) {
+            (Some(m), ..) => ListKind::Nodes(m),
+            (None, Some(w), _) => ListKind::Pane(w),
+            (None, None, Some(t)) => ListKind::Printed(t),
             _ => ListKind::Namespaces,
         };
         render_list(

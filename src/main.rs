@@ -24,6 +24,7 @@ mod sanitize;
 mod shell;
 mod spinner;
 mod state;
+mod table;
 mod theme;
 mod tree_view;
 mod views;
@@ -3167,6 +3168,8 @@ enum ListKind<'a> {
     Pods(&'a MetricsState),
     Nodes(&'a MetricsState),
     Pane(panes::Pane),
+    /// The server's printer columns, for a type without a pane.
+    Printed(&'a table::Table),
 }
 
 fn count_text(n: Option<u64>) -> String {
@@ -3194,7 +3197,7 @@ fn render_list(
 ) {
     list.ensure_selected(visible.len());
     let (pods, nodes, metrics) = match kind {
-        ListKind::Namespaces | ListKind::Pane(_) => (false, false, None),
+        ListKind::Namespaces | ListKind::Pane(_) | ListKind::Printed(_) => (false, false, None),
         ListKind::Pods(m) => (true, false, Some(m)),
         ListKind::Nodes(m) => (false, true, Some(m)),
     };
@@ -3232,17 +3235,25 @@ fn render_list(
     };
 
     // (title, which sort column it is, width)
-    let workload = if let ListKind::Pane(w) = kind {
-        Some(w)
-    } else {
-        None
+    // columns of its own between STATUS and AGE: a pane's, or the server's
+    let middle: Option<Vec<(&str, Constraint)>> = match &kind {
+        ListKind::Pane(w) => Some(panes::columns(*w)),
+        ListKind::Printed(t) => Some(
+            t.titles
+                .iter()
+                .zip(&t.widths)
+                .map(|(title, width)| (title.as_str(), Constraint::Length(*width)))
+                .collect(),
+        ),
+        _ => None,
     };
-    let columns: Vec<(&str, Option<Column>, Constraint)> = if let Some(w) = workload {
+    let workload = middle.is_some();
+    let columns: Vec<(&str, Option<Column>, Constraint)> = if let Some(middle) = middle {
         let mut c = vec![
             ("NAME", Some(Column::Name), Constraint::Fill(2)),
             ("STATUS", Some(Column::Status), Constraint::Length(14)),
         ];
-        c.extend(panes::columns(w).into_iter().map(|(t, w)| (t, None, w)));
+        c.extend(middle.into_iter().map(|(t, w)| (t, None, w)));
         c.push(("AGE", Some(Column::Age), Constraint::Length(5)));
         c
     } else if nodes {
@@ -3299,7 +3310,7 @@ fn render_list(
     let rows = visible.iter().map(|n| {
         let age_text = format_age(now - n.created);
         let age = Cell::from(age_text.clone()).style(Style::new().fg(theme::age(&age_text)));
-        if let (Some(extra), true) = (&n.extra, workload.is_some()) {
+        if let (Some(extra), true) = (&n.extra, workload) {
             let mut cells = vec![name_cell(n), status_cell(n)];
             let titles = columns.iter().filter(|c| c.1.is_none()).map(|c| c.0);
             cells.extend(extra.iter().zip(titles).map(|((t, c), title)| {
