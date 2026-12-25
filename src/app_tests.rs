@@ -25,7 +25,14 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
             )
         };
         match path {
-            "/api/v1" => resources("v1", &resource("pods", "Pod", "po")),
+            "/api/v1" => resources(
+                "v1",
+                &[
+                    resource("pods", "Pod", "po"),
+                    resource("namespaces", "Namespace", "ns"),
+                ]
+                .join(","),
+            ),
             "/apis" => Some((
                 200,
                 r#"{"kind": "APIGroupList", "groups": [{"name": "apps", "versions": [{"groupVersion": "apps/v1", "version": "v1"}]}]}"#.into(),
@@ -93,6 +100,7 @@ impl Harness<'_> {
         flow
     }
 
+    #[track_caller]
     fn key(&mut self, code: KeyCode) {
         assert!(self.press(code, KeyModifiers::NONE).is_none());
     }
@@ -342,5 +350,91 @@ fn overlays_and_commands_return_where_they_should() {
         h.key(KeyCode::Esc);
         assert_eq!(h.crumbs(), "Dashboard");
         assert_eq!(h.app.state.open, state::Level::Dashboard);
+    });
+}
+
+#[test]
+fn port_forwards_open_once_and_one_esc_leaves() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("pf");
+        h.open("pf");
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Namespaces");
+    });
+}
+
+#[test]
+fn a_command_for_the_open_pod_list_keeps_its_search() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Char('/'));
+        h.text("we");
+        h.key(KeyCode::Enter);
+        h.open("po");
+        assert_eq!(h.app.pods.as_ref().unwrap().scope.as_deref(), Some("apps"));
+        h.key(KeyCode::Esc); // the search survived, so this drops it
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods");
+    });
+}
+
+#[test]
+fn helm_goes_back_to_the_dashboard_and_the_dashboard_quits() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("helm");
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Dashboard");
+        let flow = h.press(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(matches!(flow, Some(Flow::Exit(Exit::Quit))));
+    });
+}
+
+#[test]
+fn the_namespace_list_keeps_its_search_across_the_dashboard() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Char('/'));
+        h.text("ap");
+        h.key(KeyCode::Enter);
+        h.key(KeyCode::Esc); // drops the search
+        h.key(KeyCode::Char('>'));
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Dashboard");
+        assert_eq!(h.app.state.open, state::Level::Dashboard);
+        let sort = h.app.state.sort.namespaces;
+        h.open("ns");
+        assert_eq!(h.crumbs(), "Namespaces");
+        assert_eq!(h.app.state.sort.namespaces, sort);
+        h.row("apps");
+    });
+}
+
+#[test]
+fn crumbs_name_what_an_overlay_was_opened_from() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Char('d'));
+        h.key(KeyCode::Char('y'));
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods > web-1 > YAML");
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods > web-1 > Details");
+        h.key(KeyCode::Char('l'));
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods > web-1 > Logs");
+        h.key(KeyCode::Esc);
+        h.key(KeyCode::Esc); // details have no `:`
+        h.open("deploy");
+        h.row("web");
+        let list = h.crumbs();
+        h.key(KeyCode::Char('l'));
+        assert_eq!(h.crumbs(), format!("{list} > Logs"));
+        h.key(KeyCode::Esc);
+        h.key(KeyCode::Enter); // its pods: a filtered list is still a resource level
+        h.row("web-1");
+        assert_eq!(h.app.state.open, state::Level::Resource);
     });
 }
