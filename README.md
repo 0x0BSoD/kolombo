@@ -105,6 +105,37 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
   usage columns and graphs stay empty and the list says `metrics n/a`.
 - A system clipboard for copying from the YAML pane (`arboard`).
 
+## Install
+
+Homebrew (macOS, and Linux on x86_64):
+
+```sh
+brew install 0x0BSoD/tap/kolombo
+```
+
+Nix, without installing:
+
+```sh
+nix run github:0x0BSoD/kolombo
+```
+
+Home Manager, as a flake input:
+
+```nix
+# flake.nix
+inputs.kolombo.url = "github:0x0BSoD/kolombo";
+
+# Home Manager configuration
+imports = [ inputs.kolombo.homeManagerModules.default ];
+programs.kolombo = {
+  enable = true;
+  settings.aliases.dp = "deployments"; # written to ~/.config/kolombo/config.yaml
+};
+```
+
+Release tarballs are on the [releases page](https://github.com/0x0BSoD/kolombo/releases). Neither
+package brings `kubectl` or `helm`; install them yourself if you want the actions that need them.
+
 ## Build and run
 
 ```sh
