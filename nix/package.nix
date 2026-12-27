@@ -1,6 +1,7 @@
 {
   lib,
   rustPlatform,
+  cacert,
 }:
 
 let
@@ -20,6 +21,13 @@ rustPlatform.buildRustPackage {
   };
 
   cargoLock.lockFile = ../Cargo.lock;
+
+  # The kube client loads native root certificates even for a plain-http test
+  # server, and the Linux build sandbox has none.
+  nativeCheckInputs = [ cacert ];
+  preCheck = ''
+    export SSL_CERT_FILE=${cacert}/etc/ssl/certs/ca-bundle.crt
+  '';
 
   # kubectl and helm are looked up in PATH at run time, so the user's own versions are used.
   meta = {
