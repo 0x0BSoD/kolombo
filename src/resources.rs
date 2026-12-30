@@ -284,8 +284,14 @@ impl Catalog {
         let mut types = probe.types;
         let previous = self.get();
         for r in previous.iter().filter(|r| probe.failed.contains(&r.group)) {
-            if find(&types, &r.group, &r.name).is_none() {
-                types.push(r.clone());
+            // the known entry wins: the new one may be of another version, only because the
+            // preferred one did not answer
+            match types
+                .iter_mut()
+                .find(|t| t.group == r.group && t.name == r.name)
+            {
+                Some(found) => *found = r.clone(),
+                None => types.push(r.clone()),
             }
         }
         self.store(types);
@@ -372,7 +378,7 @@ pub fn matches(all: &[ResourceInfo], query: &str, matcher: &SkimMatcherV2) -> Ve
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn res(name: &str, singular: &str, short: &[&str], kind: &str, group: &str) -> ResourceInfo {
@@ -452,12 +458,19 @@ mod tests {
         assert_eq!(catalog.get().len(), 1, "half an answer changes nothing");
         catalog.update(probe(true, &["x.io"]));
         assert!(catalog.get().contains(&crd) && catalog.get().len() == 3);
+        let mut other = probe(true, &["x.io"]);
+        other.types.push(ResourceInfo {
+            version: "v1alpha1".into(),
+            ..crd.clone()
+        });
+        catalog.update(other);
+        assert!(catalog.get().contains(&crd) && catalog.get().len() == 3);
         catalog.update(probe(true, &[]));
         assert!(!catalog.get().contains(&crd), "a deleted CRD goes");
     }
 
     /// Discovery of one group with two versions; `core` answers for `/api/v1`.
-    fn served(uri: &str, core: (u16, String)) -> (u16, String) {
+    pub(crate) fn served(uri: &str, core: (u16, String)) -> (u16, String) {
         let list = |version: &str, kinds: &[(&str, &str)]| {
             let kinds: Vec<String> = kinds
                 .iter()
@@ -488,7 +501,7 @@ mod tests {
         }
     }
 
-    const CORE: &str = r#"{"kind": "APIResourceList", "groupVersion": "v1", "resources": [{"name": "secrets", "singularName": "secret", "namespaced": true, "kind": "Secret", "verbs": ["list", "watch"]}]}"#;
+    pub(crate) const CORE: &str = r#"{"kind": "APIResourceList", "groupVersion": "v1", "resources": [{"name": "secrets", "singularName": "secret", "namespaced": true, "kind": "Secret", "verbs": ["list", "watch"]}]}"#;
 
     #[tokio::test]
     async fn kinds_of_every_version_are_found_in_the_preferred_one() {

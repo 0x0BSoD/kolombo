@@ -744,4 +744,25 @@ spec:
             );
         }
     }
+
+    #[tokio::test]
+    async fn an_object_is_sent_in_the_version_of_the_file() {
+        use crate::resources::tests::{CORE, served};
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let client = crate::fake::recording(move |method, uri, _| {
+            if method == "PATCH" {
+                seen.lock().unwrap().push(uri.to_string());
+            }
+            Some(served(uri, (200, CORE.into())))
+        });
+        let docs =
+            documents("apiVersion: gw.io/v1alpha2\nkind: HTTPRoute\nmetadata: {name: r}").unwrap();
+        apply(client, Arc::new(docs), "default".into(), false).await;
+        let sent = sent.lock().unwrap();
+        assert!(
+            sent[0].starts_with("/apis/gw.io/v1alpha2/namespaces/default/httproutes/r"),
+            "{sent:?}"
+        );
+    }
 }
