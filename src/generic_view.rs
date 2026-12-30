@@ -904,7 +904,7 @@ impl GenericView {
         match action? {
             Action::Pods { scope, filter } => Some(Action::Logs {
                 scope,
-                labels: filter.labels?,
+                labels: filter.labels.unwrap_or_default(), // none: every pod of the namespace
                 title: filter.crumbs.join("/"),
             }),
             _ => None,

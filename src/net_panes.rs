@@ -183,8 +183,8 @@ pub(crate) fn target(
     }
 }
 
-/// The types of route a Gateway or ListenerSet `o` can have; the first one the cluster serves opens.
-/// Those that a listener with routes takes come first, else HTTPRoute.
+/// The types of route a Gateway or ListenerSet `o` can have, by what its listeners with routes take;
+/// HTTPRoute when they do not say. The first one the cluster serves opens.
 fn routes_to(kinds: &'static [&'static str], o: &DynamicObject) -> Vec<Target> {
     const ROUTES: [(&str, &str); 5] = [
         ("HTTPRoute", "httproutes"),
@@ -198,17 +198,37 @@ fn routes_to(kinds: &'static [&'static str], o: &DynamicObject) -> Vec<Target> {
         .flat_map(|l| arr(&l["supportedKinds"]))
         .map(|k| s(&k["kind"]))
         .collect();
-    let (mut plurals, rest): (Vec<_>, Vec<_>) =
-        ROUTES.iter().partition(|(kind, _)| used.contains(kind));
-    plurals.extend(rest);
-    let to = |(_, plural): (&str, &'static str)| {
+    let mut found: Vec<_> = ROUTES.iter().filter(|r| used.contains(&r.0)).collect();
+    if found.is_empty() {
+        found.push(&ROUTES[0]);
+    }
+    let to = |(_, plural): &(&str, &'static str)| {
         let (ns, name) = (o.namespace().unwrap_or_default(), o.name_any());
         target(GATEWAY_GROUP, plural, move |r| {
             let own = r.namespace().unwrap_or_default();
             arr(&r.data["spec"]["parentRefs"]).any(|p| points_at(p, &own, kinds, &ns, &name))
         })
     };
-    plurals.into_iter().map(to).collect()
+    found.into_iter().map(to).collect()
+}
+
+/// A Gateway does not say which of the types it takes its routes are of. When one of them is `open`,
+/// these are the commands for the rest, if served.
+pub fn other_routes(
+    targets: &[Target],
+    open: &str,
+    served: impl Fn(&Target) -> bool,
+) -> Vec<String> {
+    let route = |plural: &str| plural.ends_with("routes");
+    if !route(open) {
+        return Vec::new();
+    }
+    let rest = targets
+        .iter()
+        .filter(|t| route(t.plural) && t.plural != open);
+    rest.filter(|t| served(t))
+        .map(|t| format!(":{}", t.plural))
+        .collect()
 }
 
 fn services(wanted: HashSet<(String, String)>) -> Target {
@@ -1040,7 +1060,7 @@ mod tests {
         // Enter on a gateway tries ListenerSets first (both groups), then routes
         let chain = open(enter(Pane::Gateway, &gw));
         assert_eq!(
-            chain.iter().map(|t| t.plural).take(3).collect::<Vec<_>>(),
+            chain.iter().map(|t| t.plural).collect::<Vec<_>>(),
             ["listenersets", "xlistenersets", "httproutes"]
         );
         let ls = |parent: &str| {
@@ -1215,5 +1235,20 @@ mod tests {
             ),
             "tcproutes"
         );
+    }
+
+    #[test]
+    fn the_types_of_route_that_are_not_open_are_named() {
+        let targets = |plurals: &[&'static str]| -> Vec<Target> {
+            let one = |p: &&'static str| target(GATEWAY_GROUP, p, |_| true);
+            plurals.iter().map(one).collect()
+        };
+        let all = targets(&["listenersets", "httproutes", "grpcroutes"]);
+        assert_eq!(other_routes(&all, "httproutes", |_| true), [":grpcroutes"]);
+        assert!(
+            other_routes(&all, "httproutes", |_| false).is_empty(),
+            "not served"
+        );
+        assert!(other_routes(&all, "listenersets", |_| true).is_empty());
     }
 }

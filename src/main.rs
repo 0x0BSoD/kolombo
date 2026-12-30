@@ -455,7 +455,8 @@ async fn list_all<T: Clone, F>(
 where
     F: Future<Output = Result<kube::api::ObjectList<T>, kube::Error>>,
 {
-    let mut params = params.clone().limit(500);
+    let mut params = params.clone();
+    params.limit.get_or_insert(500);
     let mut items = Vec::new();
     loop {
         match answered(page(params.clone())).await {
@@ -1514,12 +1515,13 @@ fn render_header(frame: &mut Frame, area: Rect, info: &HeaderInfo, crumbs: &[Str
     let version = info.version.get().map_or("…", String::as_str);
     let left = Line::from(vec![
         Span::styled(" KOLOMBO ", bold.bg(Color::Cyan).fg(Color::Black)),
-        Span::styled("  context ", label),
-        Span::styled(info.context.clone(), value),
+        // before the context: a long name must not push it off the screen
         Span::styled(
-            if readonly() { "  READ-ONLY " } else { "" },
+            if readonly() { " READ-ONLY " } else { "" },
             bold.bg(Color::Yellow).fg(Color::Black),
         ),
+        Span::styled("  context ", label),
+        Span::styled(info.context.clone(), value),
     ]);
     let right = Line::from(vec![
         Span::styled("k8s ", label),
@@ -2420,8 +2422,14 @@ async fn connect(context: Option<&str>) -> anyhow::Result<Session> {
         // Ask for the server version in the background so an unreachable cluster can't block startup.
         let (version, client) = (info.version.clone(), client.clone());
         tasks.push(tokio::spawn(async move {
-            let v = client.apiserver_version().await.map(|i| i.git_version);
-            let _ = version.set(v.unwrap_or_else(|_| "unreachable".into()));
+            // the header shows "…" until there is an answer, however late the VPN comes up
+            loop {
+                if let Ok(info) = answered(client.apiserver_version()).await {
+                    let _ = version.set(info.git_version);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
+            }
         }));
     }
     // Informer: the watcher streams events, the reflector mirrors them into `store`.
@@ -3032,23 +3040,29 @@ fn render_modal(
             frame.set_cursor_position((input.x + 2 + query.chars().count() as u16, input.y));
         }
         Modal::Scale { key, kind, input } => {
+            // whole, however long the name is
+            let mut lines: Vec<Line> = cut_rows(&format!("Scale {kind} \"{key}\""), 44)
+                .into_iter()
+                .map(Line::from)
+                .collect();
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled("replicas: ", Style::new().fg(crate::theme::DIM)),
+                Span::raw(input.as_str()),
+            ]));
+            let rows = lines.len() as u16;
             let area = frame
                 .area()
-                .centered(Constraint::Length(46), Constraint::Length(5));
+                .centered(Constraint::Length(46), Constraint::Length(rows + 2));
             frame.render_widget(Clear, area);
-            let lines = vec![
-                Line::from(format!("Scale {kind} \"{key}\"")),
-                Line::raw(""),
-                Line::from(vec![
-                    Span::styled("replicas: ", Style::new().fg(crate::theme::DIM)),
-                    Span::raw(input.as_str()),
-                ]),
-            ];
             frame.render_widget(
                 Paragraph::new(lines).block(Block::bordered().title(" Scale (↑↓ ±1, Enter, Esc) ")),
                 area,
             );
-            frame.set_cursor_position((area.x + 1 + 10 + input.chars().count() as u16, area.y + 3));
+            frame.set_cursor_position((
+                area.x + 1 + 10 + input.chars().count() as u16,
+                area.y + rows,
+            ));
         }
         Modal::Quit { forwards, ops } => {
             let mut text = Vec::new();
@@ -3288,7 +3302,7 @@ async fn delete_obj<K: Kind>(api: &Api<K>, name: &str) -> String {
 async fn replace_strictly<K: Kind>(
     api: &Api<K>,
     name: &str,
-    obj: &DynamicObject,
+    obj: &k8s_openapi::serde_json::Value,
 ) -> anyhow::Result<()> {
     let body = k8s_openapi::serde_json::to_vec(obj)?;
     let request = kube::core::Request::new(api.resource_url());
@@ -3307,7 +3321,7 @@ async fn replace_strictly<K: Kind>(
 async fn replace_obj<K: Kind>(
     api: &Api<K>,
     name: &str,
-    obj: &DynamicObject,
+    obj: &k8s_openapi::serde_json::Value,
     file: &Path,
 ) -> String {
     match replace_strictly(api, name, obj).await {
@@ -3473,7 +3487,7 @@ fn copy(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> anyhow::Resul
 fn edit_obj<K: Kind>(
     terminal: &mut DefaultTerminal,
     obj: &K,
-) -> anyhow::Result<Option<(String, DynamicObject, PathBuf)>> {
+) -> anyhow::Result<Option<(String, k8s_openapi::serde_json::Value, PathBuf)>> {
     let name = obj.name_any();
     let mut copy = obj.clone();
     copy.meta_mut().managed_fields = None; // noise, kubectl hides it too
@@ -3515,7 +3529,12 @@ fn edit_obj<K: Kind>(
         }
     };
     let failed = (!status.success()).then(|| format!("editor exited with {status}"));
-    Ok(edited(&path, &before, failed)?.map(|obj| (name, obj, path)))
+    // not as an object of ours: that would drop a mistyped field before the server can refuse it
+    let Some(after) = edited::<serde_yaml_ng::Value>(&path, &before, failed)? else {
+        return Ok(None);
+    };
+    let obj = apply::plain(after).map_err(|e| anyhow::anyhow!("{KEPT}{}: {e}", path.display()))?;
+    Ok(Some((name, obj, path)))
 }
 
 /// What the editor left behind. An unchanged file is removed, a changed one stays on disk.
@@ -5902,9 +5921,19 @@ impl<'a> App<'a> {
                 }
                 Some(generic_view::Action::Open { targets, path }) => {
                     let types = resource_types.get();
-                    let found = targets
-                        .into_iter()
-                        .find_map(|t| Some((resources::find(&types, t.group, t.plural)?, t.keep)));
+                    let found = targets.iter().find_map(|t| {
+                        let info = resources::find(&types, t.group, t.plural)?;
+                        Some((info, t.keep.clone()))
+                    });
+                    if let Some((info, _)) = &found {
+                        let served = |t: &net_panes::Target| {
+                            resources::find(&types, t.group, t.plural).is_some()
+                        };
+                        let more = net_panes::other_routes(&targets, &info.name, served);
+                        if !more.is_empty() {
+                            self.message = format!("may also have routes in {}", more.join(", "));
+                        }
+                    }
                     match found {
                         Some((info, keep)) => {
                             let mut view = open_generic(client, rt, tx, self.activity, info, None, self.state.sort.resource);
@@ -7470,10 +7499,11 @@ mod tests {
         let file = std::env::temp_dir().join(format!("kolombo-strict-{}", std::process::id()));
         std::fs::write(
             &file,
-            "apiVersion: v1\nkind: Pod\nmetadata: {name: p}\nspec: {nodeNmae: x}",
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: p, lables: {a: b}}\nspec: {nodeNmae: x}",
         )
         .unwrap();
-        let obj = edited::<DynamicObject>(&file, "", None).unwrap().unwrap();
+        let after = edited::<serde_yaml_ng::Value>(&file, "", None).unwrap();
+        let obj = apply::plain(after.unwrap()).unwrap();
         let api: Api<Pod> = Api::namespaced(client, "n");
         let said = replace_obj(&api, "p", &obj, &file).await;
         assert!(
@@ -7484,7 +7514,10 @@ mod tests {
         let sent = sent.lock().unwrap();
         let request = "PUT /api/v1/namespaces/n/pods/p?fieldValidation=Strict ";
         assert!(sent[0].starts_with(request), "{sent:?}");
-        assert!(sent[0].contains("nodeNmae"), "{sent:?}");
+        assert!(
+            sent[0].contains("nodeNmae") && sent[0].contains("lables"),
+            "{sent:?}"
+        );
     }
 
     #[test]
