@@ -3274,9 +3274,34 @@ async fn delete_obj<K: Kind>(api: &Api<K>, name: &str) -> String {
     }
 }
 
+/// Replace an object with what was written, as it was written: a field the server does not know is
+/// an error, where it would be dropped without a word by default.
+async fn replace_strictly<K: Kind>(
+    api: &Api<K>,
+    name: &str,
+    obj: &DynamicObject,
+) -> anyhow::Result<()> {
+    let body = k8s_openapi::serde_json::to_vec(obj)?;
+    let request = kube::core::Request::new(api.resource_url());
+    let mut request = request.replace(name, &PostParams::default(), body)?;
+    // PostParams has no such option
+    let url = request.uri().to_string();
+    let url = url.trim_end_matches(['?', '&']);
+    let sep = if url.contains('?') { "&" } else { "?" };
+    *request.uri_mut() = format!("{url}{sep}fieldValidation=Strict").parse()?;
+    let client = api.clone().into_client();
+    client.request::<DynamicObject>(request).await?;
+    Ok(())
+}
+
 /// Save the edit kept in `file`; the file goes only once the cluster has it.
-async fn replace_obj<K: Kind>(api: &Api<K>, name: &str, obj: &K, file: &Path) -> String {
-    match api.replace(name, &PostParams::default(), obj).await {
+async fn replace_obj<K: Kind>(
+    api: &Api<K>,
+    name: &str,
+    obj: &DynamicObject,
+    file: &Path,
+) -> String {
+    match replace_strictly(api, name, obj).await {
         Ok(_) => {
             let _ = std::fs::remove_file(file);
             format!("{name} updated")
@@ -3439,7 +3464,7 @@ fn copy(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> anyhow::Resul
 fn edit_obj<K: Kind>(
     terminal: &mut DefaultTerminal,
     obj: &K,
-) -> anyhow::Result<Option<(String, K, PathBuf)>> {
+) -> anyhow::Result<Option<(String, DynamicObject, PathBuf)>> {
     let name = obj.name_any();
     let mut copy = obj.clone();
     copy.meta_mut().managed_fields = None; // noise, kubectl hides it too
@@ -7420,5 +7445,36 @@ mod tests {
         assert!(pod_events(&pod(""), &store).is_empty());
         let mirror = pod(", annotations: {kubernetes.io/config.mirror: hash}");
         assert_eq!(pod_events(&mirror, &store).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_edit_reaches_the_server_as_it_was_written() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let client = crate::fake::recording(move |method, uri, body| {
+            seen.lock().unwrap().push(format!("{method} {uri} {body}"));
+            Some(crate::fake::status(
+                400,
+                "strict decoding error: unknown field",
+            ))
+        });
+        let file = std::env::temp_dir().join(format!("kolombo-strict-{}", std::process::id()));
+        std::fs::write(
+            &file,
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: p}\nspec: {nodeNmae: x}",
+        )
+        .unwrap();
+        let obj = edited::<DynamicObject>(&file, "", None).unwrap().unwrap();
+        let api: Api<Pod> = Api::namespaced(client, "n");
+        let said = replace_obj(&api, "p", &obj, &file).await;
+        assert!(
+            said.contains("strict decoding error") && file.exists(),
+            "{said}"
+        );
+        std::fs::remove_file(&file).unwrap();
+        let sent = sent.lock().unwrap();
+        let request = "PUT /api/v1/namespaces/n/pods/p?fieldValidation=Strict ";
+        assert!(sent[0].starts_with(request), "{sent:?}");
+        assert!(sent[0].contains("nodeNmae"), "{sent:?}");
     }
 }
