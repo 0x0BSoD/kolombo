@@ -1055,3 +1055,26 @@ fn popups_show_over_fullscreen_logs() {
         assert!(h.screen().contains("draining n1"), "{}", h.screen());
     });
 }
+
+#[test]
+fn a_success_does_not_hide_a_failure_of_the_same_batch() {
+    with_app(false, |h| {
+        h.row("apps");
+        let mut finish = |messages: &[&str]| {
+            h.app.activity.ops_started += 1; // a new batch
+            h.frame();
+            for m in messages {
+                let message = Some(m.to_string());
+                h.app.tx.send(Done { id: 0, message }).unwrap();
+            }
+            h.frame();
+            h.snap.status.clone()
+        };
+        assert_eq!(finish(&["a deleting", "b deleting"]), "b deleting");
+        let one = finish(&["a deleting", "delete failed: b", "c deleting"]);
+        assert_eq!(one, "delete failed: b");
+        let two = finish(&["delete failed: a", "b deleting", "delete failed: c"]);
+        assert_eq!(two, "2 failed: delete failed: a; delete failed: c");
+        assert_eq!(finish(&["d deleting"]), "d deleting");
+    });
+}

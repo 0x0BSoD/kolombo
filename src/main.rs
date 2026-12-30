@@ -3975,8 +3975,9 @@ struct App<'a> {
     forwards: Vec<port_forward::Forward>,  // live port forwards
     clipboard: Option<arboard::Clipboard>, // created on first copy, kept alive
     message: String, // result of the last action; expires after a few seconds, see `notice_ttl`
-    message_seen: String, // to notice when `message` changed
-    message_at: Instant, // when it appeared
+    failures: Vec<String>, // of the operations started last: a success of the same batch must not hide them
+    message_seen: String,  // to notice when `message` changed
+    message_at: Instant,   // when it appeared
     state: state::State,
     saved: state::State, // what the file holds right now
     switching: Option<Switching>,
@@ -4040,6 +4041,7 @@ impl<'a> App<'a> {
             clipboard: None,
             message: notice,
             message_seen: String::new(),
+            failures: Vec::new(),
             message_at: Instant::now(),
             saved: state.clone(),
             state,
@@ -4404,12 +4406,22 @@ impl<'a> App<'a> {
         if self.activity.ops_started != self.ops_seen {
             self.ops_seen = self.activity.ops_started;
             self.message.clear(); // the new operation's spinner matters more than an old result
+            self.failures.clear();
         }
         while let Ok(done) = rx.try_recv() {
             self.activity.finish(done.id);
             match done.message {
                 Some(m) if m.contains(KEPT) => self.notices.push(m),
-                Some(m) => self.message = m,
+                Some(m) => {
+                    if is_failure(&m) {
+                        self.failures.push(m.clone());
+                    }
+                    self.message = match self.failures.as_slice() {
+                        [] => m,
+                        [only] => only.clone(),
+                        all => format!("{} failed: {}", all.len(), all.join("; ")),
+                    };
+                }
                 None => {}
             }
         }
