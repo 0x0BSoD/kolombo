@@ -1113,3 +1113,25 @@ fn ctrl_with_a_letter_is_not_that_letter() {
         assert_eq!(h.app.activity.ops_started, 0, "nothing is uncordoned");
     });
 }
+
+#[test]
+fn another_namespace_keeps_the_node_of_a_pod_list() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Char('f'));
+        h.row("worker-1");
+        h.key(KeyCode::Enter);
+        h.until("the node's pods", |app, _| {
+            views::pods(&app.stack).is_some()
+        });
+        h.ctrl('n');
+        h.text("apps");
+        h.key(KeyCode::Enter);
+        let pods = views::pods(&h.app.stack).unwrap();
+        assert_eq!(pods.scope.as_deref(), Some("apps"));
+        let filter = pods.filter.as_ref().unwrap();
+        assert_eq!(filter.fields.as_deref(), Some("spec.nodeName=worker-1"));
+    });
+}

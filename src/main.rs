@@ -3627,6 +3627,15 @@ struct PodFilter {
     labels: Option<String>, // e.g. app=web
 }
 
+impl PodFilter {
+    /// The pods of a node are of every namespace; those of a workload are of its own, so picking
+    /// another one means all its pods.
+    fn any_namespace(&self) -> bool {
+        let fields = self.fields.as_deref().unwrap_or_default();
+        self.labels.is_none() && fields.starts_with("spec.nodeName=")
+    }
+}
+
 /// Which column set `render_list` draws; pods and nodes also carry live usage.
 enum ListKind<'a> {
     Namespaces,
@@ -5400,6 +5409,9 @@ impl<'a> App<'a> {
                             if let Some(scope) = target.filter(|t| *t != current) {
                                 // the same list in the new namespace; what is below it stays
                                 let info = views::generic(&self.stack).map(|g| g.info.clone());
+                                let filter =
+                                    views::pods(&self.stack).and_then(|p| p.filter.clone());
+                                let filter = filter.filter(PodFilter::any_namespace);
                                 let below = self.stack.len() - 1;
                                 views::truncate(&mut self.stack, self.activity, below);
                                 let view = match info {
@@ -5417,7 +5429,7 @@ impl<'a> App<'a> {
                                     }
                                     None => {
                                         let pods =
-                                            open_pods(client, rt, tx, self.activity, scope, None);
+                                            open_pods(client, rt, tx, self.activity, scope, filter);
                                         Listing::view(Some(pods), self.state.sort.resource)
                                     }
                                 };
