@@ -80,9 +80,19 @@ pub fn documents(text: &str) -> Result<Vec<Value>, String> {
     Ok(found)
 }
 
-/// What the server said, without the rest of the response around it, one entry per line.
-fn why(e: kube::Error) -> Vec<String> {
+/// What the server said about `doc`, without the rest of the response around it, one entry per
+/// line. An error about the content of a Secret can quote the content, so it is not repeated.
+fn why(doc: &Value, e: kube::Error) -> Vec<String> {
     let message = match e {
+        // these are about access, the name or who owns a field, not about values
+        kube::Error::Api(e)
+            if doc["kind"] == "Secret" && !matches!(e.code, 401 | 403 | 404 | 409) =>
+        {
+            format!(
+                "rejected: {} ({}); the details are hidden, they can hold secret values",
+                e.reason, e.code
+            )
+        }
         kube::Error::Api(e) => e.message,
         other => tidy_error(&other.to_string()),
     };
@@ -344,14 +354,14 @@ async fn preview(client: &Client, docs: &[Value], default_ns: &str, force: bool)
                     Mark::Head,
                     format!("{}: conflict, others own some fields", target.title),
                 ));
-                out.lines.extend(notes(why(kube::Error::Api(e))));
+                out.lines.extend(notes(why(doc, kube::Error::Api(e))));
             }
             (Err(e), _) | (_, Err(e)) => {
                 // such as a namespace that an earlier document creates
                 out.changes += 1;
                 out.lines
                     .push((Mark::Head, format!("{}: cannot preview", target.title)));
-                out.lines.extend(notes(why(e)));
+                out.lines.extend(notes(why(doc, e)));
             }
         }
     }
@@ -388,7 +398,7 @@ async fn apply(
                     .api
                     .patch(&t.name, &params(force, false), &Patch::Apply(doc))
                     .await;
-                (t.title, sent.err().map(why))
+                (t.title, sent.err().map(|e| why(doc, e)))
             }
             Err(e) => (title(doc), Some(vec![sanitize::clean(&e)])),
         };
@@ -697,5 +707,41 @@ spec:
         assert_eq!(spec["volumes"][0]["secret"]["items"][0]["mode"], 256);
         assert_eq!(spec["volumes"][1]["configMap"]["defaultMode"], 420);
         assert_eq!(spec["files"][0]["mode"], "0644", "not a volume");
+    }
+
+    #[tokio::test]
+    async fn an_error_never_shows_the_value_of_a_secret() {
+        let answer = |uri: &str| {
+            Some(match uri.split('?').next().unwrap() {
+                "/api/v1" => (200, r#"{"kind": "APIResourceList", "groupVersion": "v1", "resources": [{"name": "secrets", "singularName": "secret", "namespaced": true, "kind": "Secret", "verbs": ["list", "watch"]}]}"#.to_string()),
+                "/apis" => (200, r#"{"kind": "APIGroupList", "groups": []}"#.to_string()),
+                _ => crate::fake::status(500, "expected string, got 12345"),
+            })
+        };
+        let docs = documents(
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: s}\nstringData: {password: 12345}",
+        )
+        .unwrap();
+        let text = |lines: Vec<Shown>| {
+            lines
+                .into_iter()
+                .map(|l| l.1)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let before = preview(&crate::fake::client(answer), &docs, "default", false).await;
+        let sent = apply(
+            crate::fake::client(answer),
+            Arc::new(docs),
+            "default".into(),
+            false,
+        )
+        .await;
+        for said in [text(before.lines), text(sent)] {
+            assert!(
+                said.contains("rejected") && !said.contains("12345"),
+                "{said}"
+            );
+        }
     }
 }
