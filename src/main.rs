@@ -4558,7 +4558,8 @@ impl<'a> App<'a> {
         if self.message.contains(KEPT) {
             self.notices.push(std::mem::take(&mut self.message)); // too long to read on the status line
         }
-        if self.modal.is_none() {
+        // while text is typed, the next Enter or Esc would close it unread
+        if self.modal.is_none() && !self.typing_anywhere() {
             self.modal = self.notices.pop().map(Modal::Notice);
         }
         // Busy status wins over the last message; tick moves every 120ms.

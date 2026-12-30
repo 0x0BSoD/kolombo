@@ -1149,3 +1149,18 @@ fn a_command_from_helm_goes_to_the_last_namespace() {
         );
     });
 }
+
+#[test]
+fn a_notice_waits_until_the_search_is_typed() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Char('/'));
+        h.app
+            .notices
+            .push(format!("update failed, {KEPT}/tmp/x: no"));
+        h.text("ap");
+        assert!(h.app.modal.is_none());
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.modal, Some(Modal::Notice(_))));
+    });
+}
