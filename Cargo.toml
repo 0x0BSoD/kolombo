@@ -39,4 +39,5 @@ debug = "line-tables-only"
 
 [dev-dependencies]
 http = "1"
+tokio = { version = "1.54.1", features = ["test-util"] }
 tower-test = "0.4.0"

@@ -7,9 +7,10 @@ use k8s_openapi::{
 };
 use kube::{
     Api, Client, ResourceExt,
-    api::{DeleteParams, EvictParams, ListParams, Patch, PatchParams},
+    api::{DeleteParams, EvictParams, ListParams, Patch, PatchParams, Preconditions},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -125,19 +126,36 @@ async fn evict_one(client: Client, pod: Pod, opts: DrainOpts) -> Result<(), Stri
     let (ns, name) = (pod.namespace().unwrap_or_default(), pod.name_any());
     let api: Api<Pod> = Api::namespaced(client, &ns);
     let deadline = Instant::now() + TIMEOUT;
+    // A name is not enough: while we retry, a replacement can take it, on another node.
+    let this_pod = DeleteParams::default().preconditions(Preconditions {
+        uid: pod.metadata.uid.clone(),
+        resource_version: None,
+    });
+    let eviction = EvictParams {
+        delete_options: Some(this_pod.clone()),
+        ..Default::default()
+    };
     loop {
         let result = if opts.disable_eviction {
-            api.delete(&name, &DeleteParams::default())
-                .await
-                .map(|_| ())
+            api.delete(&name, &this_pod).await.map(|_| ())
         } else {
-            api.evict(&name, &EvictParams::default()).await.map(|_| ())
+            api.evict(&name, &eviction).await.map(|_| ())
         };
         match result {
             Ok(()) => break,
             Err(e) if code(&e) == Some(404) => return Ok(()), // already gone
             Err(e) if code(&e) == Some(429) && Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_secs(5)).await
+            }
+            // the name belongs to another pod now, or ours changed under the request
+            Err(e) if code(&e) == Some(409) && Instant::now() < deadline => {
+                match api.get_opt(&name).await {
+                    Ok(Some(p)) if p.metadata.uid == pod.metadata.uid => {
+                        tokio::time::sleep(Duration::from_secs(1)).await
+                    }
+                    Ok(_) => return Ok(()),
+                    Err(e) => return Err(format!("{ns}/{name}: {e}")),
+                }
             }
             Err(e) => return Err(format!("{ns}/{name}: {e}")),
         }
@@ -271,5 +289,65 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// Drain `n1` against a scripted server; also returns the changes it asked for.
+    async fn drained(
+        opts: DrainOpts,
+        mut answer: impl FnMut(&str, &str) -> (u16, String) + Send + 'static,
+    ) -> (String, Vec<String>) {
+        let sent = Requests::default();
+        let seen = sent.clone();
+        let client = crate::fake::recording(move |method, uri, body| {
+            if method == "PATCH" {
+                return Some((200, r#"{"metadata": {"name": "n1"}}"#.into())); // the cordon
+            }
+            if method != "GET" {
+                seen.lock().unwrap().push(format!("{method} {uri} {body}"));
+            }
+            Some(answer(method, uri))
+        });
+        let said = drain(client, "n1".into(), opts).await;
+        let sent = sent.lock().unwrap().clone();
+        (said, sent)
+    }
+
+    fn json(uid: &str, extra: &str) -> String {
+        format!(
+            r#"{{"metadata": {{"name": "db-0", "namespace": "ns", "uid": "{uid}", "ownerReferences": [{{"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "db", "uid": "s", "controller": true}}]{extra}}}}}"#
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retried_eviction_never_hits_the_replacement() {
+        for disable_eviction in [false, true] {
+            let mut tries = 0;
+            let opts = DrainOpts {
+                disable_eviction,
+                ..Default::default()
+            };
+            let (said, sent) = drained(opts, move |method, uri| match method {
+                "GET" if uri.contains("fieldSelector") => {
+                    crate::fake::list("Pod", &[&json("old", "")])
+                }
+                "GET" => (200, json("new", "")),
+                _ => {
+                    tries += 1;
+                    match tries {
+                        1 => crate::fake::status(429, "disruption budget"),
+                        _ => crate::fake::status(409, "uid does not match"),
+                    }
+                }
+            })
+            .await;
+            assert_eq!(said, "n1 drained (1 pods)");
+            assert_eq!(sent.len(), 2);
+            assert!(
+                sent.iter().all(|r| r.contains(r#""uid":"old""#)),
+                "{sent:?}"
+            );
+        }
     }
 }
