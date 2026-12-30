@@ -258,14 +258,20 @@ pub(crate) fn index(w: &World) -> Index {
 
 /// Attach what each node owns, all the way down.
 pub(crate) fn grow(n: &mut Node, idx: &Index) {
-    let mut kids = idx
-        .owned
-        .get(&(n.ns.clone(), n.kind.clone(), n.name.clone()))
-        .cloned()
-        .unwrap_or_default();
+    grow_below(n, idx, &mut Vec::new());
+}
+
+/// `path` holds the owners above `n`. Owner references can form a loop, and two API groups can use
+/// the same kind and name, so an object that is already on the path is not attached again.
+fn grow_below(n: &mut Node, idx: &Index, path: &mut Vec<Owner>) {
+    let id = |n: &Node| (n.ns.clone(), n.kind.clone(), n.name.clone());
+    path.push(id(n));
+    let mut kids = idx.owned.get(&id(n)).cloned().unwrap_or_default();
+    kids.retain(|k| !path.contains(&id(k)));
     for k in &mut kids {
-        grow(k, idx);
+        grow_below(k, idx, path);
     }
+    path.pop();
     // old ReplicaSets scaled to zero are rollout history, not state
     kids.retain(|k| !(k.kind == "ReplicaSet" && k.children.is_empty() && k.note == "0/0"));
     kids.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1034,5 +1040,27 @@ mod tests {
         );
         let fine = helm_tree(&source(&good("a")), &World::default());
         assert!(fine.header.iter().all(|(k, _)| k != "Not shown"));
+    }
+
+    #[test]
+    fn owners_in_a_loop_end_the_branch() {
+        let job = |name: &str, owner: &str| {
+            obj::<Job>(&format!(
+                r#"{{"metadata": {{"name": "{name}", "namespace": "web", {}}}}}"#,
+                owned_by("Job", owner)
+            ))
+        };
+        let world = World {
+            jobs: vec![job("a", "b"), job("b", "a"), job("self", "self")],
+            ..Default::default()
+        };
+        let idx = index(&world);
+        let mut a = node("Job", "a", "web", "", String::new());
+        grow(&mut a, &idx);
+        assert_eq!(a.children.len(), 1);
+        assert!(a.children[0].name == "b" && a.children[0].children.is_empty());
+        let mut own = node("Job", "self", "web", "", String::new());
+        grow(&mut own, &idx);
+        assert!(own.children.is_empty());
     }
 }
