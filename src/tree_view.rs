@@ -401,6 +401,7 @@ pub fn argo_tree(app: &DynamicObject, w: &World) -> Tree {
     let dest = &spec["destination"];
     let default_ns = text(&dest["namespace"]);
     let idx = index(w);
+    let here = deploys_here(app);
     let mut kids: Vec<Node> = st["resources"]
         .as_array()
         .into_iter()
@@ -419,6 +420,10 @@ pub fn argo_tree(app: &DynamicObject, w: &World) -> Tree {
                 sync.clone(),
             );
             n.note_color = sync_color(&sync);
+            // Argo CD 3 does not write the health of each resource here by default
+            if n.status.is_empty() && here {
+                n.status = live(w, &n.kind, &ns, &n.name).unwrap_or_default().0;
+            }
             grow(&mut n, &idx);
             n
         })
@@ -1095,5 +1100,9 @@ mod tests {
         let tree = argo_tree(&here, &world());
         assert!(tree.header.iter().all(|(k, _)| k != "Not shown"));
         assert_eq!(tree.root.children[0].children.len(), 1);
+        assert!(
+            !tree.root.children[0].status.is_empty(),
+            "Argo CD 3: no health in the app"
+        );
     }
 }

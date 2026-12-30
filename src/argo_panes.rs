@@ -166,6 +166,15 @@ pub fn status(w: Pane, o: &DynamicObject) -> String {
     }
 }
 
+/// How many Applications the set made. `applicationStatus` is there for progressive syncs only.
+fn app_count(status: &Value) -> usize {
+    status["resourcesCount"]
+        .as_u64()
+        .map(|n| n as usize)
+        .or_else(|| status["resources"].as_array().map(Vec::len))
+        .unwrap_or_else(|| arr(&status["applicationStatus"]).count())
+}
+
 fn generators(o: &DynamicObject) -> String {
     join(
         arr(&o.data["spec"]["generators"])
@@ -194,7 +203,7 @@ pub fn cells(w: Pane, o: &DynamicObject) -> Vec<(String, Color)> {
             vec![
                 plain(text(&template["project"])),
                 plain(generators(o)),
-                plain(arr(&st["applicationStatus"]).count().to_string()),
+                plain(app_count(st).to_string()),
                 plain(source_text(source(template))),
             ]
         }
@@ -336,14 +345,23 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
                 "Sync policy",
                 Span::raw(policy_text(&t["syncPolicy"])),
             ));
-            let apps: Vec<Vec<Span>> = arr(&st["applicationStatus"])
-                .map(|a| {
-                    vec![
-                        Span::raw(format!("{}  ", s(&a["application"]))),
-                        Span::styled(text(&a["status"]), dim()),
-                    ]
-                })
+            let line = |name: &Value, status: String| {
+                vec![
+                    Span::raw(format!("{}  ", s(name))),
+                    Span::styled(status, dim()),
+                ]
+            };
+            let mut apps: Vec<Vec<Span>> = arr(&st["applicationStatus"])
+                .map(|a| line(&a["application"], text(&a["status"])))
                 .collect();
+            if apps.is_empty() {
+                apps = arr(&st["resources"])
+                    .map(|a| {
+                        let state = [&a["status"], &a["health"]["status"]].map(s);
+                        line(&a["name"], state.join(" ").trim().to_string())
+                    })
+                    .collect();
+            }
             rows.extend(lines("Applications", nonempty(apps)));
         }
         Pane::AppProject => {
@@ -663,5 +681,17 @@ mod tests {
             "CreateNamespace=true"
         );
         assert_eq!(patch["operation"]["retry"]["limit"], 3);
+    }
+
+    #[test]
+    fn an_application_set_counts_the_apps_it_made() {
+        let count = |status: &str| app_count(&serde_yaml_ng::from_str(status).unwrap());
+        assert_eq!(
+            count("{resourcesCount: 5001, resources: [{name: a}]}"),
+            5001
+        );
+        assert_eq!(count("{resources: [{name: a}, {name: b}]}"), 2);
+        assert_eq!(count("{applicationStatus: [{application: a}]}"), 1);
+        assert_eq!(count("{}"), 0);
     }
 }
