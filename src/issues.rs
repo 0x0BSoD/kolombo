@@ -140,7 +140,8 @@ fn daemon_set(d: &DaemonSet, _now: i64) -> Verdict {
 /// (plural, namespace, name) of a set that is short of pods, and when it was first seen like that.
 type Short = HashMap<(&'static str, Option<String>, String), i64>;
 
-/// Take the sets out that became short only just now. What is left gets the time it was first seen.
+/// Take the sets out that were first seen short only just now. How long the others have been, nobody
+/// knows: that is longer than we have been watching.
 fn settle(rows: &mut Vec<Problem>, short: &mut Short, now: i64) {
     let before = std::mem::take(short);
     rows.retain_mut(|p| {
@@ -150,8 +151,7 @@ fn settle(rows: &mut Vec<Problem>, short: &mut Short, now: i64) {
         let key = (p.plural, p.namespace.clone(), p.name.clone());
         let first = before.get(&key).copied().unwrap_or(now);
         short.insert(key, first);
-        p.since = Some(first);
-        overdue(p.since, now)
+        overdue(Some(first), now)
     });
 }
 
@@ -364,10 +364,18 @@ impl Issues {
         if !loading.is_empty() {
             return Some(format!("loading {}", loading.join(", ")));
         }
-        let shown = |p: &&Problem| matches!(p.plural, "statefulsets" | "daemonsets");
-        let waiting = self.short.len() - self.rows.iter().filter(shown).count();
-        (waiting > 0).then(|| {
-            format!("{waiting} StatefulSets or DaemonSets are short of pods: listed if it lasts 2m")
+        let shown = |(plural, ns, name): &&(&str, Option<String>, String)| {
+            let same = |p: &Problem| (p.plural, &p.namespace, &p.name) == (*plural, ns, name);
+            self.rows.iter().any(same)
+        };
+        let mut waiting: Vec<String> = (self.short.keys())
+            .filter(|key| !shown(key))
+            .map(|(_, ns, name)| format!("{}/{name}", ns.as_deref().unwrap_or_default()))
+            .collect();
+        waiting.sort();
+        (!waiting.is_empty()).then(|| {
+            let names = sanitize::clean(&waiting.join(", "));
+            format!("short of pods, listed if it lasts 2m: {names}")
         })
     }
 
@@ -518,7 +526,7 @@ mod tests {
         };
         assert_eq!(seen(vec![row()], 1000), None);
         assert_eq!(seen(vec![row()], 1000 + GRACE), None);
-        assert_eq!(seen(vec![row()], 1001 + GRACE), Some(Some(1000)));
+        assert_eq!(seen(vec![row()], 1001 + GRACE), Some(None));
         assert_eq!(seen(vec![], 1002 + GRACE), None);
         assert_eq!(seen(vec![row()], 1003 + GRACE), None, "it starts over");
     }
