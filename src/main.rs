@@ -1514,12 +1514,13 @@ fn render_header(frame: &mut Frame, area: Rect, info: &HeaderInfo, crumbs: &[Str
     let version = info.version.get().map_or("…", String::as_str);
     let left = Line::from(vec![
         Span::styled(" KOLOMBO ", bold.bg(Color::Cyan).fg(Color::Black)),
-        Span::styled("  context ", label),
-        Span::styled(info.context.clone(), value),
+        // before the context: a long name must not push it off the screen
         Span::styled(
-            if readonly() { "  READ-ONLY " } else { "" },
+            if readonly() { " READ-ONLY " } else { "" },
             bold.bg(Color::Yellow).fg(Color::Black),
         ),
+        Span::styled("  context ", label),
+        Span::styled(info.context.clone(), value),
     ]);
     let right = Line::from(vec![
         Span::styled("k8s ", label),
@@ -2420,8 +2421,14 @@ async fn connect(context: Option<&str>) -> anyhow::Result<Session> {
         // Ask for the server version in the background so an unreachable cluster can't block startup.
         let (version, client) = (info.version.clone(), client.clone());
         tasks.push(tokio::spawn(async move {
-            let v = client.apiserver_version().await.map(|i| i.git_version);
-            let _ = version.set(v.unwrap_or_else(|_| "unreachable".into()));
+            // the header shows "…" until there is an answer, however late the VPN comes up
+            loop {
+                if let Ok(info) = answered(client.apiserver_version()).await {
+                    let _ = version.set(info.git_version);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
+            }
         }));
     }
     // Informer: the watcher streams events, the reflector mirrors them into `store`.
