@@ -3,6 +3,7 @@
 use super::*;
 use k8s_openapi::serde_json::{self, Value};
 use kube::api::{ApiResource, DynamicObject};
+use serde_yaml_ng::Value as Yaml;
 
 const MANAGER: &str = "kolombo";
 const LIMIT: u64 = 2 * 1024 * 1024;
@@ -23,12 +24,40 @@ pub enum Mark {
 
 type Shown = (Mark, String);
 
+/// `0644` is a number to kubectl (YAML 1.1) and a string to our parser (YAML 1.2). Only the file
+/// modes of volumes are converted: anywhere else such text can be meant as it is, a zip code say.
+fn octal_modes(value: &mut Yaml) {
+    let octal = |v: &Yaml| {
+        let digits = v.as_str().filter(|s| s.starts_with('0'))?;
+        u32::from_str_radix(digits, 8).ok()
+    };
+    match value {
+        Yaml::Sequence(items) => items.iter_mut().for_each(octal_modes),
+        Yaml::Mapping(map) => {
+            let has = |key: &str| map.contains_key(key);
+            // an entry of a volume's `items`
+            let file = has("path") && (has("key") || has("fieldRef") || has("resourceFieldRef"));
+            for (key, v) in map.iter_mut() {
+                let mode = key == "defaultMode" || (file && key == "mode");
+                match octal(v) {
+                    Some(n) if mode => *v = n.into(),
+                    _ => octal_modes(v),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The objects of a YAML file; a `List` counts as its items.
 pub fn documents(text: &str) -> Result<Vec<Value>, String> {
     use serde::Deserialize;
     let mut found = Vec::new();
     for document in serde_yaml_ng::Deserializer::from_str(text) {
-        let value = Value::deserialize(document).map_err(|e| e.to_string())?;
+        let mut parsed = Yaml::deserialize(document).map_err(|e| e.to_string())?;
+        parsed.apply_merge().map_err(|e| e.to_string())?;
+        octal_modes(&mut parsed);
+        let value = serde_json::to_value(parsed).map_err(|e| e.to_string())?;
         match value {
             Value::Null => {}
             v if v["kind"] == "List" => {
@@ -642,5 +671,31 @@ mod tests {
         ];
         let rows: Vec<String> = wrap(&lines, 4).into_iter().map(|r| r.1).collect();
         assert_eq!(rows, ["abcd", "ef", ""]);
+    }
+
+    #[test]
+    fn a_file_is_read_as_kubectl_reads_it() {
+        let docs = documents(
+            r#"
+apiVersion: v1
+kind: Pod
+metadata: {name: a, labels: &l {app: web}, annotations: {<<: *l, zip: 01234}}
+spec:
+  volumes:
+  - secret: {defaultMode: 0644, items: [{key: k, path: p, mode: 0400}]}
+  - configMap: {defaultMode: 420}
+  files: [{path: /etc/x, mode: "0644"}]
+"#,
+        )
+        .unwrap();
+        let (meta, spec) = (&docs[0]["metadata"], &docs[0]["spec"]);
+        assert_eq!(
+            meta["annotations"],
+            serde_json::json!({"app": "web", "zip": "01234"})
+        );
+        assert_eq!(spec["volumes"][0]["secret"]["defaultMode"], 420);
+        assert_eq!(spec["volumes"][0]["secret"]["items"][0]["mode"], 256);
+        assert_eq!(spec["volumes"][1]["configMap"]["defaultMode"], 420);
+        assert_eq!(spec["files"][0]["mode"], "0644", "not a volume");
     }
 }
