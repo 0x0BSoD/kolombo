@@ -844,6 +844,19 @@ mod tests {
     }
 
     #[test]
+    fn a_volume_names_its_node_only_when_there_is_exactly_one() {
+        let pv = |values: &str| -> DynamicObject {
+            serde_yaml_ng::from_str(&format!(
+                r#"{{"metadata": {{"name": "pv"}}, "spec": {{"nodeAffinity": {{"required": {{"nodeSelectorTerms": [{{"matchExpressions": [{{"key": "kubernetes.io/hostname", "operator": "In", "values": {values}}}]}}]}}}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let node = |o: &DynamicObject| crate::panes::pinned_node(Pane::Pv, o);
+        assert_eq!(node(&pv(r#"["n1"]"#)).as_deref(), Some("n1"));
+        assert_eq!(node(&pv(r#"["n1", "n2"]"#)), None);
+    }
+
+    #[test]
     fn service_shows_ports_and_pending_load_balancers() {
         let svc = obj(
             r#"{"apiVersion": "v1", "kind": "Service", "metadata": {"name": "web", "namespace": "n"},

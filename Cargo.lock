@@ -1360,6 +1360,7 @@ dependencies = [
  "serde_yaml_ng",
  "tokio",
  "tower-test",
+ "unicode-width",
 ]
 
 [[package]]

@@ -3,7 +3,9 @@
 use super::*;
 use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyEvent};
 
-const POD: &str = r#"{"metadata": {"name": "web-1", "namespace": "apps", "labels": {"app": "web"}}, "spec": {"containers": [{"name": "c"}]}, "status": {"phase": "Running"}}"#;
+const POD: &str = r#"{"metadata": {"name": "web-1", "namespace": "apps", "labels": {"app": "web"}}, "spec": {"nodeName": "worker-1", "containers": [{"name": "c"}]}, "status": {"phase": "Running"}}"#;
+const NODE: &str = r#"{"apiVersion": "v1", "kind": "Node", "metadata": {"name": "worker-1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}"#;
+const OTHER_NODE: &str = r#"{"apiVersion": "v1", "kind": "Node", "metadata": {"name": "worker-0"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}"#;
 const DEPLOYMENT: &str = r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web", "namespace": "apps", "uid": "dep"}, "spec": {"template": {"spec": {"containers": [{"name": "c", "image": "web:2"}]}}, "selector": {"matchLabels": {"app": "web"}}}, "status": {"conditions": [{"type": "Available", "status": "False", "reason": "MinimumReplicasUnavailable", "message": "not enough replicas"}]}}"#;
 const EVENT: &str = r#"{"metadata": {"name": "web.1", "namespace": "apps"}, "involvedObject": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}, "type": "Warning", "reason": "FailedCreate", "message": "quota exceeded"}"#;
 
@@ -73,7 +75,7 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
                 Some(crate::fake::list("Widget", &[WIDGET]))
             }
             p if p.ends_with("/widgets") => Some((200, TABLE.into())),
-            "/api/v1/nodes" => Some(crate::fake::list("Node", &[])),
+            "/api/v1/nodes" => Some(crate::fake::list("Node", &[OTHER_NODE, NODE])),
             "/api/v1/namespaces/apps/services/front" => Some((200, SERVICE.into())),
             "/apis/networking.k8s.io/v1/namespaces/apps/ingresses/edge" => {
                 Some((200, INGRESS.into()))
@@ -93,7 +95,11 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
                 Some((200, CONFIG.replace("settings", "owned")))
             }
             "/api/v1/namespaces/apps/configmaps/owned" if uri.contains('?') => Some(
-                crate::fake::status(409, "Apply failed with 2 conflicts:\\n- .data.first\\n- .data.second"),
+                {
+                    let (code, body) = crate::fake::status(409, "Apply failed with 2 conflicts:\\n- .data.first\\n- .data.second");
+                    let causes = r#""details": {"causes": [{"reason": "FieldManagerConflict", "message": "m", "field": ".data.first"}]}, "code"#;
+                    (code, body.replacen(r#""code"#, causes, 1))
+                },
             ),
             // does not exist: a GET (no query) finds nothing, a PATCH creates it
             "/api/v1/namespaces/apps/configmaps/fresh" if uri.contains('?') => {
@@ -375,7 +381,9 @@ fn a_finished_switch_waits_until_nothing_is_open() {
     with_app(false, |h| {
         h.row("apps");
         h.app.switch_to("kolombo-test-no-such-context".into());
-        std::thread::sleep(Duration::from_millis(200));
+        h.until("the answer", |app, _| {
+            app.switching.as_ref().is_some_and(|s| s.task.is_finished())
+        });
         h.key(KeyCode::Char('/'));
         assert!(h.app.switched().is_none() && h.app.switching.is_some());
         h.key(KeyCode::Enter);
@@ -988,4 +996,251 @@ fn a_conflict_shows_every_field_and_force_is_previewed_first() {
         assert!(sent.last().unwrap().1.contains("force=true"), "{sent:?}");
     });
     std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn f_on_a_pod_opens_its_node_and_esc_returns() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Char('f'));
+        h.row("worker-1");
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods > web-1 > nodes");
+        assert!(!h.screen().contains("worker-0"), "{}", h.screen());
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods");
+
+        h.key(KeyCode::Char('d'));
+        h.key(KeyCode::Char('f'));
+        h.row("worker-1");
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods > web-1 > nodes");
+        h.key(KeyCode::Esc);
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods > web-1 > Details");
+        h.key(KeyCode::Esc);
+
+        h.ctrl('f');
+        assert!(matches!(h.app.modal, Some(Modal::PortForward(_))));
+    });
+}
+
+#[test]
+fn f_on_a_pod_without_a_node_says_so() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        let (store, mut writer) = reflector::store();
+        let mut pod: Pod = serde_yaml_ng::from_str(POD).unwrap();
+        pod.spec.as_mut().unwrap().node_name = None;
+        writer.apply_watcher_event(&watcher::Event::Apply(pod));
+        views::listing_mut(&mut h.app.stack)
+            .pods
+            .as_mut()
+            .unwrap()
+            .store = store;
+        h.key(KeyCode::Char('f'));
+        assert_eq!(h.crumbs(), "Namespaces > apps > Pods");
+        assert!(h.screen().contains("not scheduled"), "{}", h.screen());
+    });
+}
+
+#[test]
+fn popups_show_over_fullscreen_logs() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Char('l'));
+        h.key(KeyCode::Char('f'));
+        h.app.modal = Some(Modal::Quit {
+            forwards: 1,
+            ops: vec!["draining n1".into()],
+        });
+        h.frame();
+        assert!(h.screen().contains("draining n1"), "{}", h.screen());
+    });
+}
+
+#[test]
+fn a_success_does_not_hide_a_failure_of_the_same_batch() {
+    with_app(false, |h| {
+        h.row("apps");
+        let mut finish = |messages: &[&str]| {
+            h.app.activity.ops_started += 1; // a new batch
+            h.frame();
+            for m in messages {
+                let message = Some(m.to_string());
+                h.app.tx.send(Done { id: 0, message }).unwrap();
+            }
+            h.frame();
+            h.snap.status.clone()
+        };
+        assert_eq!(finish(&["a deleting", "b deleting"]), "b deleting");
+        let one = finish(&["a deleting", "delete failed: b", "c deleting"]);
+        assert_eq!(one, "delete failed: b");
+        let two = finish(&["delete failed: a", "b deleting", "delete failed: c"]);
+        assert_eq!(two, "2 failed: delete failed: a; delete failed: c");
+        assert_eq!(finish(&["d deleting"]), "d deleting");
+    });
+}
+
+#[test]
+fn a_delete_is_sent_after_yes_and_takes_the_dependents() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("jobs");
+        h.row("nightly");
+        h.ctrl('d');
+        assert!(h.sent.lock().unwrap().is_empty());
+        h.key(KeyCode::Char('y'));
+        let sent = h.sent.clone();
+        h.until("the request", |_, _| !sent.lock().unwrap().is_empty());
+        let (method, uri, body) = sent.lock().unwrap()[0].clone();
+        assert_eq!(method, "DELETE");
+        assert!(uri.contains("/namespaces/apps/jobs/nightly"), "{uri}");
+        assert!(
+            body.contains(r#""propagationPolicy":"Background""#),
+            "{body}"
+        );
+    });
+}
+
+#[test]
+fn ctrl_with_a_letter_is_not_that_letter() {
+    with_app(false, |h| {
+        h.row("apps");
+        assert!(h.ctrl('e').is_none(), "no editor");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Char('f'));
+        h.row("worker-1");
+        assert!(h.ctrl('u').is_none());
+        assert_eq!(h.app.activity.ops_started, 0, "nothing is uncordoned");
+    });
+}
+
+#[test]
+fn another_namespace_keeps_the_node_of_a_pod_list() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Char('f'));
+        h.row("worker-1");
+        h.key(KeyCode::Enter);
+        h.until("the node's pods", |app, _| {
+            views::pods(&app.stack).is_some()
+        });
+        h.ctrl('n');
+        h.text("apps");
+        h.key(KeyCode::Enter);
+        let pods = views::pods(&h.app.stack).unwrap();
+        assert_eq!(pods.scope.as_deref(), Some("apps"));
+        let filter = pods.filter.as_ref().unwrap();
+        assert_eq!(filter.fields.as_deref(), Some("spec.nodeName=worker-1"));
+    });
+}
+
+#[test]
+fn a_command_from_helm_goes_to_the_last_namespace() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.app.state.namespace = Some("last".into());
+        h.open("helm");
+        h.open("deploy");
+        assert_eq!(
+            views::generic(&h.app.stack).unwrap().scope.as_deref(),
+            Some("last")
+        );
+    });
+}
+
+#[test]
+fn a_notice_waits_until_the_search_is_typed() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Char('/'));
+        h.app
+            .notices
+            .push(format!("update failed, {KEPT}/tmp/x: no"));
+        h.text("ap");
+        assert!(h.app.modal.is_none());
+        h.key(KeyCode::Enter);
+        assert!(matches!(h.app.modal, Some(Modal::Notice(_))));
+    });
+}
+
+#[test]
+fn helm_and_issues_can_be_the_first_screen() {
+    with_app(false, |h| {
+        for (name, crumbs) in [("helm", "Helm releases"), ("issues", "Issues")] {
+            let all = h.app.resource_types.get();
+            let found = resources::matches(&all, name, &SkimMatcherV2::default()); // as main does
+            h.app.state.resource = found[0].clone();
+            h.app.state.open = state::Level::Resource;
+            h.app.stack.truncate(1);
+            h.app.reopen();
+            h.frame();
+            assert_eq!(h.crumbs(), crumbs);
+        }
+    });
+}
+
+#[test]
+fn a_delete_names_the_whole_object() {
+    with_app(false, |h| {
+        h.row("apps");
+        let name = format!(
+            "kube-system/{}-7d9f8b6c5d-abcde",
+            "very-long-deployment-name".repeat(4)
+        );
+        h.app.modal = Some(Modal::Delete {
+            names: vec![name],
+            kind: "pod".into(),
+            yes: false,
+        });
+        h.frame();
+        assert!(h.screen().contains("7d9f8b6c5d-abcde\"?"), "{}", h.screen());
+        assert!(h.screen().contains(" Yes "), "{}", h.screen());
+    });
+}
+
+#[test]
+fn marked_rows_are_deleted_and_nothing_else_is() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        let (store, mut writer) = reflector::store();
+        for name in ["web-1", "web-2", "web-3"] {
+            let pod: Pod = serde_yaml_ng::from_str(&POD.replace("web-1", name)).unwrap();
+            writer.apply_watcher_event(&watcher::Event::Apply(pod));
+        }
+        let pods = views::listing_mut(&mut h.app.stack).pods.as_mut();
+        pods.unwrap().store = store;
+        h.frame();
+        h.key(KeyCode::Char(' '));
+        h.key(KeyCode::Char('j'));
+        h.key(KeyCode::Char(' '));
+        h.ctrl('d');
+        assert!(h.screen().contains("Delete 2 "), "{}", h.screen());
+        assert!(h.sent.lock().unwrap().is_empty(), "not before the answer");
+        h.key(KeyCode::Char('y'));
+        let sent = h.sent.clone();
+        h.until("two requests", |_, _| sent.lock().unwrap().len() >= 2);
+        std::thread::sleep(Duration::from_millis(50)); // a third one would be there by now
+        let mut sent: Vec<_> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r.0, r.1))
+            .collect();
+        sent.sort();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        for (request, pod) in sent.iter().zip(["web-1", "web-3"]) {
+            let expected = format!("DELETE /api/v1/namespaces/apps/pods/{pod}");
+            assert!(request.trim_end_matches('?') == expected, "{sent:?}");
+        }
+    });
 }

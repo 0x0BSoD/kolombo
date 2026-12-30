@@ -3,6 +3,7 @@
 use super::*;
 use k8s_openapi::serde_json::{self, Value};
 use kube::api::{ApiResource, DynamicObject};
+use serde_yaml_ng::Value as Yaml;
 
 const MANAGER: &str = "kolombo";
 const LIMIT: u64 = 2 * 1024 * 1024;
@@ -23,13 +24,45 @@ pub enum Mark {
 
 type Shown = (Mark, String);
 
+/// `0644` is a number to kubectl (YAML 1.1) and a string to our parser (YAML 1.2). Only the file
+/// modes of volumes are converted: anywhere else such text can be meant as it is, a zip code say.
+fn octal_modes(value: &mut Yaml) {
+    let octal = |v: &Yaml| {
+        let digits = v.as_str().filter(|s| s.starts_with('0'))?;
+        u32::from_str_radix(digits, 8).ok()
+    };
+    match value {
+        Yaml::Sequence(items) => items.iter_mut().for_each(octal_modes),
+        Yaml::Mapping(map) => {
+            let has = |key: &str| map.contains_key(key);
+            // an entry of a volume's `items`
+            let file = has("path") && (has("key") || has("fieldRef") || has("resourceFieldRef"));
+            for (key, v) in map.iter_mut() {
+                let mode = key == "defaultMode" || (file && key == "mode");
+                match octal(v) {
+                    Some(n) if mode => *v = n.into(),
+                    _ => octal_modes(v),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What kubectl would send for this YAML, every field included, known to us or not.
+pub fn plain(mut parsed: Yaml) -> Result<Value, String> {
+    parsed.apply_merge().map_err(|e| e.to_string())?;
+    octal_modes(&mut parsed);
+    serde_json::to_value(parsed).map_err(|e| e.to_string())
+}
+
 /// The objects of a YAML file; a `List` counts as its items.
 pub fn documents(text: &str) -> Result<Vec<Value>, String> {
     use serde::Deserialize;
     let mut found = Vec::new();
     for document in serde_yaml_ng::Deserializer::from_str(text) {
-        let value = Value::deserialize(document).map_err(|e| e.to_string())?;
-        match value {
+        let parsed = Yaml::deserialize(document).map_err(|e| e.to_string())?;
+        match plain(parsed)? {
             Value::Null => {}
             v if v["kind"] == "List" => {
                 found.extend(v["items"].as_array().cloned().unwrap_or_default())
@@ -51,9 +84,19 @@ pub fn documents(text: &str) -> Result<Vec<Value>, String> {
     Ok(found)
 }
 
-/// What the server said, without the rest of the response around it, one entry per line.
-fn why(e: kube::Error) -> Vec<String> {
+/// What the server said about `doc`, without the rest of the response around it, one entry per
+/// line. An error about the content of a Secret can quote the content, so it is not repeated.
+fn why(doc: &Value, e: kube::Error) -> Vec<String> {
     let message = match e {
+        // these are about access, the name or who owns a field, not about values
+        kube::Error::Api(e)
+            if doc["kind"] == "Secret" && !matches!(e.code, 401 | 403 | 404 | 409) =>
+        {
+            format!(
+                "rejected: {} ({}); the details are hidden, they can hold secret values",
+                e.reason, e.code
+            )
+        }
         kube::Error::Api(e) => e.message,
         other => tidy_error(&other.to_string()),
     };
@@ -66,19 +109,13 @@ fn notes(lines: Vec<String>) -> impl Iterator<Item = Shown> {
 
 /// `lines` cut to `width`, so that scrolling counts what is on the screen.
 fn wrap(lines: &[Shown], width: usize) -> Vec<Shown> {
-    let mut out = Vec::new();
-    for (mark, text) in lines {
-        let chars: Vec<char> = text.chars().collect();
-        if chars.is_empty() {
-            out.push((*mark, String::new()));
-        }
-        out.extend(
-            chars
-                .chunks(width.max(1))
-                .map(|c| (*mark, c.iter().collect())),
-        );
-    }
-    out
+    lines
+        .iter()
+        .flat_map(|(mark, text)| {
+            let rows = crate::cut_rows(text, width.max(1));
+            rows.into_iter().map(|row| (*mark, row))
+        })
+        .collect()
 }
 
 /// Where one document goes, and how to call it.
@@ -108,7 +145,9 @@ fn target(
     let info = types
         .iter()
         .find(|t| t.group == group && t.kind == kind)
-        .ok_or_else(|| format!("the cluster does not serve {api_version} {kind}"))?;
+        .ok_or_else(|| {
+            format!("the cluster does not serve {api_version} {kind}, or did not answer")
+        })?;
     let gvk = GroupVersionKind::gvk(group, version, kind);
     let resource = ApiResource::from_gvk_with_plural(&gvk, &info.name);
     let name = doc["metadata"]["name"].as_str().unwrap_or_default();
@@ -255,6 +294,14 @@ fn diff(old: &[String], new: &[String]) -> Vec<Shown> {
     shown
 }
 
+fn owned_by_others(e: &kube::core::Status) -> bool {
+    let causes = e.details.iter().flat_map(|d| &d.causes);
+    e.code == 409
+        && causes
+            .into_iter()
+            .any(|c| c.reason == "FieldManagerConflict")
+}
+
 pub struct Preview {
     pub lines: Vec<Shown>,
     pub changes: usize, // objects that would be created or changed, or could not be previewed
@@ -307,20 +354,21 @@ async fn preview(client: &Client, docs: &[Value], default_ns: &str, force: bool)
                     .push((Mark::Head, format!("{}: {what}", target.title)));
                 out.lines.extend(lines);
             }
-            (_, Err(kube::Error::Api(e))) if e.code == 409 => {
+            // any other conflict, such as an old resourceVersion in the file, is not for F to solve
+            (_, Err(kube::Error::Api(e))) if owned_by_others(&e) => {
                 out.conflicts += 1;
                 out.lines.push((
                     Mark::Head,
                     format!("{}: conflict, others own some fields", target.title),
                 ));
-                out.lines.extend(notes(why(kube::Error::Api(e))));
+                out.lines.extend(notes(why(doc, kube::Error::Api(e))));
             }
             (Err(e), _) | (_, Err(e)) => {
                 // such as a namespace that an earlier document creates
                 out.changes += 1;
                 out.lines
                     .push((Mark::Head, format!("{}: cannot preview", target.title)));
-                out.lines.extend(notes(why(e)));
+                out.lines.extend(notes(why(doc, e)));
             }
         }
     }
@@ -357,7 +405,7 @@ async fn apply(
                     .api
                     .patch(&t.name, &params(force, false), &Patch::Apply(doc))
                     .await;
-                (t.title, sent.err().map(why))
+                (t.title, sent.err().map(|e| why(doc, e)))
             }
             Err(e) => (title(doc), Some(vec![sanitize::clean(&e)])),
         };
@@ -640,5 +688,100 @@ mod tests {
         ];
         let rows: Vec<String> = wrap(&lines, 4).into_iter().map(|r| r.1).collect();
         assert_eq!(rows, ["abcd", "ef", ""]);
+    }
+
+    #[test]
+    fn a_file_is_read_as_kubectl_reads_it() {
+        let docs = documents(
+            r#"
+apiVersion: v1
+kind: Pod
+metadata: {name: a, labels: &l {app: web}, annotations: {<<: *l, zip: 01234}}
+spec:
+  volumes:
+  - secret: {defaultMode: 0644, items: [{key: k, path: p, mode: 0400}]}
+  - configMap: {defaultMode: 420}
+  files: [{path: /etc/x, mode: "0644"}]
+"#,
+        )
+        .unwrap();
+        let (meta, spec) = (&docs[0]["metadata"], &docs[0]["spec"]);
+        assert_eq!(
+            meta["annotations"],
+            serde_json::json!({"app": "web", "zip": "01234"})
+        );
+        assert_eq!(spec["volumes"][0]["secret"]["defaultMode"], 420);
+        assert_eq!(spec["volumes"][0]["secret"]["items"][0]["mode"], 256);
+        assert_eq!(spec["volumes"][1]["configMap"]["defaultMode"], 420);
+        assert_eq!(spec["files"][0]["mode"], "0644", "not a volume");
+    }
+
+    #[tokio::test]
+    async fn an_error_never_shows_the_value_of_a_secret() {
+        let answer = |uri: &str| {
+            Some(match uri.split('?').next().unwrap() {
+                "/api/v1" => (200, r#"{"kind": "APIResourceList", "groupVersion": "v1", "resources": [{"name": "secrets", "singularName": "secret", "namespaced": true, "kind": "Secret", "verbs": ["list", "watch"]}]}"#.to_string()),
+                "/apis" => (200, r#"{"kind": "APIGroupList", "groups": []}"#.to_string()),
+                _ => crate::fake::status(500, "expected string, got 12345"),
+            })
+        };
+        let docs = documents(
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: s}\nstringData: {password: 12345}",
+        )
+        .unwrap();
+        let text = |lines: Vec<Shown>| {
+            lines
+                .into_iter()
+                .map(|l| l.1)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let before = preview(&crate::fake::client(answer), &docs, "default", false).await;
+        let sent = apply(
+            crate::fake::client(answer),
+            Arc::new(docs),
+            "default".into(),
+            false,
+        )
+        .await;
+        for said in [text(before.lines), text(sent)] {
+            assert!(
+                said.contains("rejected") && !said.contains("12345"),
+                "{said}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_object_is_sent_in_the_version_of_the_file() {
+        use crate::resources::tests::{CORE, served};
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let client = crate::fake::recording(move |method, uri, _| {
+            if method == "PATCH" {
+                seen.lock().unwrap().push(uri.to_string());
+            }
+            Some(served(uri, (200, CORE.into())))
+        });
+        let docs =
+            documents("apiVersion: gw.io/v1alpha2\nkind: HTTPRoute\nmetadata: {name: r}").unwrap();
+        apply(client, Arc::new(docs), "default".into(), false).await;
+        let sent = sent.lock().unwrap();
+        assert!(
+            sent[0].starts_with("/apis/gw.io/v1alpha2/namespaces/default/httproutes/r"),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn only_owned_fields_can_be_taken_over() {
+        let conflict = |details: &str| {
+            let json = format!(r#"{{"code": 409, "reason": "Conflict", "message": "m"{details}}}"#);
+            owned_by_others(&serde_json::from_str(&json).unwrap())
+        };
+        assert!(conflict(
+            r#", "details": {"causes": [{"reason": "FieldManagerConflict", "message": "m", "field": ".data.a"}]}"#
+        ));
+        assert!(!conflict(""), "an old resourceVersion");
     }
 }

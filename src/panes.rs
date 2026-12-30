@@ -216,6 +216,26 @@ pub fn columns(w: Pane) -> Vec<(&'static str, Constraint)> {
     }
 }
 
+/// The one node a volume can be used on (local disks), for the NODE column. A claim's
+/// `selected-node` is not used: it is where the volume was first needed, not where it is now.
+pub fn pinned_node(w: Pane, o: &DynamicObject) -> Option<String> {
+    if w != Pane::Pv {
+        return None;
+    }
+    let terms = o.data["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"].as_array()?;
+    let [term] = terms.as_slice() else {
+        return None; // terms are alternatives: more than one node may do
+    };
+    let hostname = term["matchExpressions"]
+        .as_array()?
+        .iter()
+        .find(|e| e["key"] == "kubernetes.io/hostname" && e["operator"] == "In")?;
+    match hostname["values"].as_array()?.as_slice() {
+        [only] => Some(text(only)),
+        _ => None,
+    }
+}
+
 pub(crate) fn num(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0)
 }
@@ -260,17 +280,6 @@ pub(crate) fn images(o: &DynamicObject) -> String {
         Some(((_, first), [])) => short_image(first),
         Some(((_, first), rest)) => format!("{} +{}", short_image(first), rest.len()),
     }
-}
-
-fn selector(o: &DynamicObject) -> String {
-    let labels = &o.data["spec"]["selector"]["matchLabels"];
-    labels
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(k, v)| format!("{k}={}", text(v)))
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 /// `spec.selector` as a label-selector string for the API (`app=web,tier in (a,b),!canary`).
@@ -684,7 +693,7 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
         _ => {}
     }
     if w != Pane::ControllerRevision {
-        rows.push(field("Selector", Span::raw(selector(o))));
+        rows.push(field("Selector", Span::raw(label_selector(o))));
         let containers = pod_containers(o);
         let imgs = containers
             .iter()

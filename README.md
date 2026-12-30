@@ -19,7 +19,7 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
 - **Networking and Gateway API** panes (Ingress, IngressClass, NetworkPolicy, GatewayClass, Gateway,
   ListenerSet, HTTPRoute and the other routes, ReferenceGrant, BackendTLSPolicy). `Enter` walks down
   the hierarchy: GatewayClass → Gateway → ListenerSet → HTTPRoute → Service → Pods (`r` on a Gateway
-  or ListenerSet jumps straight to its routes). `Esc` climbs back one level at a time.
+  or ListenerSet jumps straight to its routes; if it has several types of them, HTTPRoutes). `Esc` climbs back one level at a time.
 - **Argo CD** (Application, ApplicationSet, AppProject): `Enter` goes AppProject → ApplicationSets →
   Applications (`r` on a project lists its Applications directly); `Enter` on an Application opens its
   **resource tree** (managed resources, and under workloads the ReplicaSets, Jobs and Pods they own).
@@ -46,7 +46,8 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
 - **Rollout history** (`H`) of a Deployment, StatefulSet or DaemonSet: revisions with their images and
   change cause. `Enter` on an older one rolls back to it (asks first), like `kubectl rollout undo`.
 - **Nodes** with gauges for CPU, memory and pod count, roles, version, IP and OS image.
-  `Enter` shows the pods running on that node.
+  `Enter` shows the pods running on that node, `f` on a pod goes to its node. On a wide enough terminal
+  pods, and PersistentVolumes tied to one node, get a `NODE` column; `/` finds them by node at any width.
 - **Problems** (`:issues`): pods, Deployments, StatefulSets, DaemonSets, Jobs and nodes that look
   broken, with the reason. It covers all namespaces, or the namespace of the list you open it from.
   Starting and stopping objects get two minutes before they count. `Enter` opens the object. If a
@@ -146,7 +147,7 @@ cargo run --release
 
 Run the tests with `cargo test`.
 
-Options: `-n NAMESPACE` starts in a namespace, a resource name or alias starts on that list, and
+Options: `-n NAMESPACE` starts on the pods of a namespace, a resource name or alias starts on that list, and
 `--readonly` refuses every action that changes the cluster (delete, create, scale, restart, edit,
 cordon, drain, shell, debug, apply, rollback, plugins, Flux). The header shows a `READ-ONLY` badge. Port forwards still work.
 `--debug` prints the connection steps (context, server, auth plugin, server version) to stderr before
@@ -170,6 +171,7 @@ Press `?` in any view for the keys of that view. The main ones:
 | `Space` | Mark the highlighted row and move down; `Ctrl+a` marks every visible row, `Esc` clears the marks. `Ctrl+d` then deletes the marked rows, `c`/`u` cordon or uncordon marked nodes |
 | `Ctrl+d` | Delete (asks first); in `:pf`: stop the forward |
 | `Ctrl+f` | Port forward a pod or Service |
+| `f` | Pod: go to the node it runs on; `Esc` returns |
 | `Ctrl+s` | Shell into a pod or container (`bash`, else `sh`) |
 | `s` `R` | Deployment, StatefulSet, ReplicaSet, ReplicationController: scale; Deployment, StatefulSet, DaemonSet: rolling restart (asks first) |
 | `Ctrl+x` | Switch kubeconfig context without restarting; the current one stays usable while it connects, `Esc` cancels |
@@ -216,6 +218,8 @@ Missing fields fall back to defaults and a damaged file is ignored, so it is saf
 - Drain deletes pods. `Force` together with `Disable eviction` bypasses every safety check.
 - `:issues` watches every pod, workload and Job it covers, which is heavy on large clusters. It only
   runs while the view is open.
+- The dashboard lists every pod, workload, node and event again every 10 seconds, in pages of 500.
+  On a large cluster, leave another view open instead.
 - A node's pod count needs a watch on every pod in the cluster, which is heavy on very large
   clusters. It only runs while the node list is open.
 - A type without a view of its own shows the server's printer columns, as `kubectl get` does. They

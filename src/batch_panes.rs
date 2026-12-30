@@ -30,12 +30,12 @@ fn now() -> i64 {
 fn duration(o: &DynamicObject) -> Option<i64> {
     let st = &o.data["status"];
     let start = secs(&st["startTime"])?;
-    Some(
-        secs(&st["completionTime"])
-            .or_else(|| secs(&st["failureTime"]))
-            .unwrap_or_else(now)
-            - start,
-    )
+    // a failed job has no completionTime: its condition says when it gave up
+    let failed = arr(&st["conditions"])
+        .find(|c| c["type"] == "Failed" && c["status"] == "True")
+        .and_then(|c| secs(&c["lastTransitionTime"]));
+    let end = secs(&st["completionTime"]).or(failed);
+    Some(end.unwrap_or_else(now) - start)
 }
 
 fn has_condition(o: &DynamicObject, kind: &str) -> bool {
@@ -397,5 +397,14 @@ mod tests {
         assert_eq!(job["spec"]["backoffLimit"], 2);
         assert_eq!(job["metadata"]["labels"]["a"], "b");
         assert_eq!(job["metadata"]["ownerReferences"][0]["uid"], "cj-1");
+    }
+
+    #[test]
+    fn a_failed_job_stops_counting() {
+        let job: DynamicObject = serde_yaml_ng::from_str(
+            r#"{metadata: {name: j}, status: {startTime: "2026-01-01T00:00:00Z", conditions: [{type: Failed, status: "True", lastTransitionTime: "2026-01-01T00:01:30Z"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(duration(&job), Some(90));
     }
 }

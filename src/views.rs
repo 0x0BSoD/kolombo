@@ -187,7 +187,7 @@ pub fn crumbs(stack: &[View]) -> Vec<String> {
     }
 }
 
-fn list_crumbs(listing: &Listing) -> Vec<String> {
+pub fn list_crumbs(listing: &Listing) -> Vec<String> {
     let mut path = vec!["Namespaces".into()];
     if let Some(p) = &listing.pods {
         match &p.filter {

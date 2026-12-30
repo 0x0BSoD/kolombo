@@ -5,6 +5,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::APIResourceList;
 use kube::Client;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -188,26 +189,28 @@ async fn probe(client: &Client) -> Probe {
     let mut out = Vec::new();
     let mut failed = Vec::new();
     let mut listed = true;
-    match client.list_core_api_resources("v1").await {
+    match crate::answered(client.list_core_api_resources("v1")).await {
         Ok(core) => collect(core, &mut out),
         Err(_) => listed = false,
     }
-    match client.list_api_groups().await {
+    match crate::answered(client.list_api_groups()).await {
         Ok(groups) => {
+            // every version, the preferred one first: some kinds are served only in another
             let versions: Vec<(String, String)> = groups
                 .groups
                 .into_iter()
-                .filter_map(|g| {
-                    let version = g
-                        .preferred_version
-                        .or_else(|| g.versions.into_iter().next())?;
-                    Some((g.name, version.group_version))
+                .flat_map(|g| {
+                    let preferred = g.preferred_version.map(|v| v.group_version);
+                    let mut versions: Vec<String> =
+                        g.versions.into_iter().map(|v| v.group_version).collect();
+                    versions.sort_by_key(|v| Some(v) != preferred.as_ref()); // stable
+                    versions.into_iter().map(move |v| (g.name.clone(), v))
                 })
                 .collect();
             let lists = futures::future::join_all(
                 versions
                     .iter()
-                    .map(|(_, v)| client.list_api_group_resources(v)),
+                    .map(|(_, v)| crate::answered(client.list_api_group_resources(v))),
             )
             .await;
             for ((group, _), list) in versions.into_iter().zip(lists) {
@@ -216,6 +219,8 @@ async fn probe(client: &Client) -> Probe {
                     Err(_) => failed.push(group),
                 }
             }
+            let mut seen = HashSet::new();
+            out.retain(|r| seen.insert((r.group.clone(), r.name.clone())));
         }
         Err(_) => listed = false,
     }
@@ -225,6 +230,14 @@ async fn probe(client: &Client) -> Probe {
         out.push(port_forwards());
         out.push(issues());
         out.push(apply());
+    }
+    if !listed && !out.is_empty() {
+        // half an answer: `:po`, `:ns` and `:no` must work all the same
+        for r in builtin() {
+            if find(&out, &r.group, &r.name).is_none() {
+                out.push(r);
+            }
+        }
     }
     Probe {
         types: out,
@@ -270,8 +283,17 @@ impl Catalog {
         }
         let mut types = probe.types;
         let previous = self.get();
-        let kept = previous.iter().filter(|r| probe.failed.contains(&r.group));
-        types.extend(kept.cloned());
+        for r in previous.iter().filter(|r| probe.failed.contains(&r.group)) {
+            // the known entry wins: the new one may be of another version, only because the
+            // preferred one did not answer
+            match types
+                .iter_mut()
+                .find(|t| t.group == r.group && t.name == r.name)
+            {
+                Some(found) => *found = r.clone(),
+                None => types.push(r.clone()),
+            }
+        }
         self.store(types);
     }
 
@@ -288,10 +310,14 @@ impl Catalog {
         due
     }
 
-    /// Discover until there is an answer.
+    /// Discover until there is a whole answer; half of one is used meanwhile.
     pub async fn discover_first(&self, client: &Client) {
         let mut wait = Duration::from_secs(5);
-        while !self.store(discover(client).await) {
+        loop {
+            let probe = probe(client).await;
+            if self.store(probe.types) && probe.listed {
+                break;
+            }
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(REFRESH_AFTER);
         }
@@ -352,7 +378,7 @@ pub fn matches(all: &[ResourceInfo], query: &str, matcher: &SkimMatcherV2) -> Ve
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn res(name: &str, singular: &str, short: &[&str], kind: &str, group: &str) -> ResourceInfo {
@@ -432,7 +458,82 @@ mod tests {
         assert_eq!(catalog.get().len(), 1, "half an answer changes nothing");
         catalog.update(probe(true, &["x.io"]));
         assert!(catalog.get().contains(&crd) && catalog.get().len() == 3);
+        let mut other = probe(true, &["x.io"]);
+        other.types.push(ResourceInfo {
+            version: "v1alpha1".into(),
+            ..crd.clone()
+        });
+        catalog.update(other);
+        assert!(catalog.get().contains(&crd) && catalog.get().len() == 3);
         catalog.update(probe(true, &[]));
         assert!(!catalog.get().contains(&crd), "a deleted CRD goes");
+    }
+
+    /// Discovery of one group with two versions; `core` answers for `/api/v1`.
+    pub(crate) fn served(uri: &str, core: (u16, String)) -> (u16, String) {
+        let list = |version: &str, kinds: &[(&str, &str)]| {
+            let kinds: Vec<String> = kinds
+                .iter()
+                .map(|(name, kind)| {
+                    format!(
+                        r#"{{"name": "{name}", "singularName": "", "namespaced": true, "kind": "{kind}", "verbs": ["list", "watch"]}}"#
+                    )
+                })
+                .collect();
+            let body = format!(
+                r#"{{"kind": "APIResourceList", "groupVersion": "{version}", "resources": [{}]}}"#,
+                kinds.join(",")
+            );
+            (200, body)
+        };
+        match uri.split('?').next().unwrap() {
+            "/api/v1" => core,
+            "/apis" => (
+                200,
+                r#"{"kind": "APIGroupList", "groups": [{"name": "gw.io", "versions": [{"groupVersion": "gw.io/v1alpha2", "version": "v1alpha2"}, {"groupVersion": "gw.io/v1", "version": "v1"}], "preferredVersion": {"groupVersion": "gw.io/v1", "version": "v1"}}]}"#.into(),
+            ),
+            "/apis/gw.io/v1" => list("gw.io/v1", &[("httproutes", "HTTPRoute")]),
+            "/apis/gw.io/v1alpha2" => list(
+                "gw.io/v1alpha2",
+                &[("httproutes", "HTTPRoute"), ("tcproutes", "TCPRoute")],
+            ),
+            _ => crate::fake::status(404, "not served"),
+        }
+    }
+
+    pub(crate) const CORE: &str = r#"{"kind": "APIResourceList", "groupVersion": "v1", "resources": [{"name": "secrets", "singularName": "secret", "namespaced": true, "kind": "Secret", "verbs": ["list", "watch"]}]}"#;
+
+    #[tokio::test]
+    async fn kinds_of_every_version_are_found_in_the_preferred_one() {
+        let client = crate::fake::client(|uri| Some(served(uri, (200, CORE.into()))));
+        let types = discover(&client).await;
+        let version = |name: &str| find(&types, "gw.io", name).unwrap().version;
+        assert_eq!(version("httproutes"), "v1");
+        assert_eq!(version("tcproutes"), "v1alpha2");
+        assert_eq!(types.iter().filter(|r| r.name == "httproutes").count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_a_first_answer_keeps_the_builtin_types_and_is_asked_again() {
+        let half =
+            crate::fake::client(|uri| Some(served(uri, crate::fake::status(500, "try again"))));
+        let types = discover(&half).await;
+        assert!(
+            find(&types, "", "nodes").is_some() && find(&types, "gw.io", "tcproutes").is_some()
+        );
+        assert!(find(&types, "", "secrets").is_none());
+
+        let mut asked = 0;
+        let client = crate::fake::client(move |uri| {
+            asked += usize::from(uri == "/api/v1");
+            let core = match asked {
+                0 | 1 => crate::fake::status(500, "try again"),
+                _ => (200, CORE.into()),
+            };
+            Some(served(uri, core))
+        });
+        let catalog = Catalog::default();
+        catalog.discover_first(&client).await;
+        assert!(find(&catalog.get(), "", "secrets").is_some());
     }
 }

@@ -1,6 +1,6 @@
 //! Live pod logs: one follow stream per container, merged by timestamp.
 
-use futures::{AsyncBufReadExt, StreamExt};
+use futures::{AsyncBufRead, AsyncBufReadExt};
 use k8s_openapi::{api::core::v1::Pod, jiff::Timestamp};
 use kube::{
     Api, Client, ResourceExt,
@@ -57,6 +57,7 @@ struct LogLine {
 struct Buf {
     lines: VecDeque<LogLine>, // sorted by ts
     names: Vec<String>,       // one label per followed container; LogLine::container indexes it
+    top: usize, // first shown line while not following; here, because `push` moves the lines
 }
 
 /// Keep the end of a long label: for pods it is the part that tells them apart.
@@ -75,20 +76,18 @@ fn register(shared: &Mutex<Buf>, label: &str) -> usize {
     b.names.len() - 1
 }
 
-/// `2026-11-23T10:15:30.123456789Z message` -> timestamp + message. Lines without a timestamp
-/// (should not happen with `timestamps: true`) keep the whole text and sort as "now".
-fn parse(container: usize, raw: &str) -> LogLine {
+/// `2026-11-23T10:15:30.123456789Z message` -> timestamp + message. None without a timestamp: with
+/// `timestamps: true` that is the kubelet talking, not the container.
+fn parse(container: usize, raw: &str) -> Option<LogLine> {
     let (stamp, text) = raw.split_once(' ').unwrap_or((raw, ""));
-    match stamp.parse::<Timestamp>() {
-        Ok(t) => LogLine {
-            ts: t.as_nanosecond(),
-            clock: t.strftime("%H:%M:%S").to_string(),
-            container,
-            text: crate::sanitize::clean(text),
-            note: false,
-        },
-        Err(_) => note_or_plain(container, raw, false),
-    }
+    let t = stamp.parse::<Timestamp>().ok()?;
+    Some(LogLine {
+        ts: t.as_nanosecond(),
+        clock: t.strftime("%H:%M:%S").to_string(),
+        container,
+        text: crate::sanitize::clean(text),
+        note: false,
+    })
 }
 
 fn note_or_plain(container: usize, text: &str, note: bool) -> LogLine {
@@ -110,8 +109,57 @@ fn push(shared: &Mutex<Buf>, line: LogLine) {
         b.lines.partition_point(|l| l.ts <= line.ts)
     };
     b.lines.insert(at, line);
+    // keep the same line at the top, except at the very start: that stays the start
+    if b.top > 0 && at <= b.top {
+        b.top += 1;
+    }
     if b.lines.len() > CAP + 1000 {
         b.lines.drain(..1000); // drop in chunks so this is not O(n) per line
+        b.top = b.top.saturating_sub(1000);
+    }
+}
+
+/// Where a stream is, kept across reconnects.
+#[derive(Default)]
+struct Position {
+    last: Option<i128>, // the newest timestamp seen
+    said: String,       // the last line without one, which every reconnect can repeat
+}
+
+/// Read one connection to its end. Bytes that are not UTF-8 are replaced, not treated as a failure.
+async fn read_lines(
+    stream: impl AsyncBufRead,
+    container: usize,
+    position: &mut Position,
+    shared: &Mutex<Buf>,
+) -> std::io::Result<()> {
+    // `sinceTime` has a resolution of seconds, so a reconnect repeats some lines. Only those are
+    // dropped: within a connection, stdout and stderr can be slightly out of order.
+    let resumed_from = position.last;
+    let mut stream = std::pin::pin!(stream);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        if stream.read_until(b'\n', &mut raw).await? == 0 {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let text = text.trim_end_matches(['\n', '\r']);
+        match parse(container, text) {
+            Some(line) => {
+                if resumed_from.is_some_and(|t| line.ts <= t) {
+                    continue;
+                }
+                position.last = position.last.max(Some(line.ts));
+                position.said.clear();
+                push(shared, line);
+            }
+            None if position.said == text => {}
+            None => {
+                position.said = text.to_string();
+                push(shared, note_or_plain(container, text, true));
+            }
+        }
     }
 }
 
@@ -127,7 +175,7 @@ async fn follow(
     previous: bool,
     shared: Arc<Mutex<Buf>>,
 ) {
-    let mut last: Option<i128> = None;
+    let mut position = Position::default();
     let mut last_note = String::new();
     loop {
         let mut lp = LogParams {
@@ -139,7 +187,7 @@ async fn follow(
         };
         // A dead instance may have stopped long before any time range, so take its tail.
         let range = if previous { Range::All } else { range };
-        match (last, range) {
+        match (position.last, range) {
             (Some(t), _) => lp.since_time = Timestamp::from_nanosecond(t + 1).ok(),
             (None, Range::Minutes(m)) => lp.since_seconds = Some(m * 60),
             (None, Range::All) => lp.tail_lines = Some(CAP as i64),
@@ -147,19 +195,11 @@ async fn follow(
         match api.log_stream(&pod, &lp).await {
             Ok(stream) => {
                 last_note.clear();
-                let mut lines = Box::pin(stream.lines());
-                while let Some(item) = lines.next().await {
-                    match item {
-                        Ok(raw) => {
-                            let line = parse(index, &raw);
-                            if last.is_some_and(|l| line.ts <= l) {
-                                continue; // already shown before the reconnect
-                            }
-                            last = Some(line.ts);
-                            push(&shared, line);
-                        }
-                        Err(_) => break,
-                    }
+                let read = read_lines(stream, index, &mut position, &shared).await;
+                // a live log reconnects and goes on; this one would just look complete
+                if let (Err(e), true) = (read, previous) {
+                    let msg = format!("log cut short: {e}");
+                    push(&shared, note_or_plain(index, &msg, true));
                 }
             }
             Err(e) => {
@@ -288,7 +328,6 @@ pub struct LogView {
     query: String,  // search text, matched ignoring ASCII case
     typing: bool,   // the search text is being typed
     only: bool,     // show matching lines only
-    top: usize,     // first shown line while not following
     hscroll: usize, // columns skipped when not wrapping
     height: usize,  // body rows, learned at render time
     shared: Arc<Mutex<Buf>>,
@@ -337,7 +376,6 @@ impl LogView {
             query: String::new(),
             typing: false,
             only: true,
-            top: 0,
             hscroll: 0,
             height: 1,
             shared: Arc::default(),
@@ -398,8 +436,7 @@ impl LogView {
         for t in self.tasks.drain(..) {
             t.abort();
         }
-        self.top = 0;
-        self.start();
+        self.start(); // a new buffer, read from its top
     }
 
     /// Keys are search text right now, not commands.
@@ -419,10 +456,10 @@ impl LogView {
     fn scroll(&mut self, down: bool, count: usize) {
         self.follow = false; // scrolling by hand always stops autoscroll
         let needle = self.filter();
-        let buf = self.shared.lock().unwrap();
+        let mut buf = self.shared.lock().unwrap();
         for _ in 0..count {
-            match next_match(&buf.lines, self.top, down, &needle) {
-                Some(i) => self.top = i,
+            match next_match(&buf.lines, buf.top, down, &needle) {
+                Some(i) => buf.top = i,
                 None => break,
             }
         }
@@ -443,9 +480,9 @@ impl LogView {
             return;
         }
         let needle = self.query.to_ascii_lowercase();
-        let buf = self.shared.lock().unwrap();
-        if let Some(i) = next_match(&buf.lines, self.top, down, &needle) {
-            self.top = i;
+        let mut buf = self.shared.lock().unwrap();
+        if let Some(i) = next_match(&buf.lines, buf.top, down, &needle) {
+            buf.top = i;
             self.follow = false;
         }
     }
@@ -503,7 +540,7 @@ impl LogView {
             KeyCode::PageUp => self.scroll(false, self.height),
             KeyCode::Char('g') => {
                 self.follow = false;
-                self.top = 0;
+                self.shared.lock().unwrap().top = 0;
             }
             KeyCode::Char('G') => self.follow = true,
             KeyCode::Char('l') | KeyCode::Right if !self.wrap => self.hscroll += 8,
@@ -539,7 +576,7 @@ impl LogView {
         let border = if self.full { 0 } else { 2 };
         self.height = area.height.saturating_sub(border).max(1) as usize;
         let (border, bare) = if self.full { (0, true) } else { (2, false) };
-        let buf = self.shared.lock().unwrap();
+        let mut buf = self.shared.lock().unwrap();
         let multi = buf.names.len() > 1;
         let name_w = if multi {
             buf.names
@@ -570,6 +607,7 @@ impl LogView {
             }
             rows
         };
+        let top;
         let rows: Vec<Line> = if self.follow {
             // Walk back from the newest line until the screen is full.
             let (mut acc, mut count, mut i) = (Vec::new(), 0, n);
@@ -582,13 +620,13 @@ impl LogView {
                 count += r.len();
                 acc.push(r);
             }
-            self.top = i; // so turning autoscroll off keeps what you see
+            top = i; // so turning autoscroll off keeps what you see
             let mut flat: Vec<Line> = acc.into_iter().rev().flatten().collect();
             flat.drain(..flat.len().saturating_sub(self.height));
             flat
         } else {
-            self.top = snap(&buf.lines, self.top.min(n.saturating_sub(1)), filter);
-            let (mut out, mut i) = (Vec::new(), self.top);
+            top = snap(&buf.lines, buf.top.min(n.saturating_sub(1)), filter);
+            let (mut out, mut i) = (Vec::new(), top);
             while i < n && out.len() < self.height {
                 if matches(&buf.lines[i], filter) {
                     out.extend(show(i));
@@ -598,6 +636,7 @@ impl LogView {
             out.truncate(self.height);
             out
         };
+        buf.top = top;
         drop(buf);
 
         if self.full {
@@ -756,15 +795,11 @@ impl Fmt {
             return vec![Line::from(head)];
         }
         let room = self.width.saturating_sub(self.prefix_width()).max(10);
-        let chars: Vec<char> = text.chars().collect();
-        if chars.is_empty() {
-            return vec![Line::from(head)];
-        }
-        chars
-            .chunks(room)
+        crate::cut_rows(text, room)
+            .into_iter()
             .enumerate()
-            .map(|(i, c)| {
-                let part = Span::styled(c.iter().collect::<String>(), style);
+            .map(|(i, row)| {
+                let part = Span::styled(row, style);
                 if i == 0 {
                     let mut first = head.clone();
                     first.push(part);
@@ -805,8 +840,8 @@ mod tests {
 
     #[test]
     fn parses_timestamp_and_orders_lines() {
-        let a = parse(0, "2026-11-23T10:00:05.5Z second");
-        let b = parse(1, "2026-11-23T10:00:05.123456789Z first");
+        let a = parse(0, "2026-11-23T10:00:05.5Z second").unwrap();
+        let b = parse(1, "2026-11-23T10:00:05.123456789Z first").unwrap();
         assert_eq!((a.text.as_str(), a.clock.as_str()), ("second", "10:00:05"));
         assert!(b.ts < a.ts); // ".123…" is earlier than ".5", though "5Z" sorts before "1" as text
         let shared = Mutex::new(Buf::default());
@@ -835,7 +870,7 @@ mod tests {
         assert_eq!(next_match(&lines, 0, true, ""), Some(1));
         assert_eq!(snap(&lines, 2, "error"), 2);
         assert_eq!(snap(&lines, 2, "a"), 1);
-        let colored = parse(0, "2026-11-23T10:00:00Z level=\x1b[31merror\x1b[0m");
+        let colored = parse(0, "2026-11-23T10:00:00Z level=\x1b[31merror\x1b[0m").unwrap();
         assert!(matches(&colored, "level=error"));
         let marked = highlight(Line::from("an ERROR, é error"), "error");
         let hits: Vec<_> = marked
@@ -858,7 +893,7 @@ mod tests {
 
     #[test]
     fn wrap_continues_under_the_text_and_names_show_for_many_containers() {
-        let line = parse(1, "2026-11-23T10:00:00Z 0123456789abcdefghij");
+        let line = parse(1, "2026-11-23T10:00:00Z 0123456789abcdefghij").unwrap();
         let names = vec!["web".to_string(), "sidecar".to_string()];
         let f = Fmt {
             wrap: true,
@@ -890,6 +925,54 @@ mod tests {
                 .map(text)
                 .collect::<Vec<_>>(),
             ["0123456789", "abcdefghij"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_keeps_every_new_line() {
+        let shared = Mutex::new(Buf::default());
+        let mut at = Position::default();
+        let mut read = async |bytes: &[u8]| {
+            let stream = futures::io::Cursor::new(bytes.to_vec());
+            read_lines(stream, 0, &mut at, &shared).await.unwrap();
+            let buf = shared.lock().unwrap();
+            buf.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+        };
+        // not UTF-8, and one line out of order
+        let first =
+            b"2026-01-01T00:00:01Z a\n2026-01-01T00:00:03Z caf\xe9\n2026-01-01T00:00:02Z b\r\n";
+        assert_eq!(read(first).await, ["a", "b", "caf\u{fffd}"]);
+        // reconnected: the overlap is dropped, what is new stays, a repeated notice shows once
+        let again =
+            b"2026-01-01T00:00:03Z caf\xe9\n2026-01-01T00:00:05Z d\n2026-01-01T00:00:04Z c\n";
+        assert_eq!(read(again).await, ["a", "b", "caf\u{fffd}", "c", "d"]);
+        for _ in 0..3 {
+            assert_eq!(read(b"unable to retrieve container logs\n").await.len(), 6);
+        }
+        // the notice, stamped with our clock, did not move the position
+        let late = read(b"2026-01-01T00:00:06Z e\n").await;
+        assert!(late.contains(&"e".to_string()), "{late:?}");
+    }
+
+    #[test]
+    fn the_line_being_read_stays_where_it_is() {
+        let shared = Mutex::new(Buf::default());
+        let line = |n: usize| {
+            let mut line = note_or_plain(0, &n.to_string(), false);
+            line.ts = n as i128;
+            line
+        };
+        (0..CAP + 1000).for_each(|n| push(&shared, line(n * 2)));
+        shared.lock().unwrap().top = 5000;
+        let top = || {
+            let b = shared.lock().unwrap();
+            b.lines[b.top].text.clone()
+        };
+        assert_eq!(top(), "10000");
+        push(&shared, line(101)); // late, and one too many: the oldest lines go
+        assert_eq!(
+            (top().as_str(), shared.lock().unwrap().top),
+            ("10000", 4001)
         );
     }
 }
