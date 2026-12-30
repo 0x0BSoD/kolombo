@@ -2670,12 +2670,37 @@ fn open_shell(
     }
 }
 
-/// A yes/no popup.
-fn render_confirm(frame: &mut Frame, title: &str, question: String, note: &str, yes: bool) {
-    let area = frame
-        .area()
-        .centered(Constraint::Percentage(55), Constraint::Length(6));
-    frame.render_widget(Clear, area);
+/// `text` cut into rows of at most `width` terminal columns, at least one row. CJK letters and
+/// emoji take two columns each.
+fn cut_rows(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > width && used > 0 {
+            rows.push(String::new());
+            used = 0;
+        }
+        rows.last_mut().unwrap().push(c);
+        used += w;
+    }
+    rows
+}
+
+/// A yes/no popup. The question is shown whole: its end is what tells two pods apart.
+fn render_confirm(
+    frame: &mut Frame,
+    title: &str,
+    question: String,
+    note: &str,
+    yes: bool,
+    border: Color,
+) {
+    let width = frame.area().width * 55 / 100;
+    let mut text: Vec<Line> = cut_rows(&question, width.saturating_sub(2).max(1) as usize)
+        .into_iter()
+        .map(Line::from)
+        .collect();
     let button = |label: &str, focused: bool| {
         let style = if focused {
             Style::new().add_modifier(Modifier::REVERSED)
@@ -2684,23 +2709,25 @@ fn render_confirm(frame: &mut Frame, title: &str, question: String, note: &str, 
         };
         Span::styled(format!(" {label} "), style)
     };
-    let text = vec![
-        Line::from(question),
-        Line::from(Span::styled(
-            note.to_string(),
-            Style::new().fg(crate::theme::DIM),
-        )),
-        Line::raw(""),
-        Line::from(vec![
-            button("Yes", yes),
-            Span::raw("   "),
-            button("No", !yes),
-        ]),
-    ];
+    text.push(Line::styled(
+        note.to_string(),
+        Style::new().fg(crate::theme::DIM),
+    ));
+    if !note.is_empty() {
+        text.push(Line::raw(""));
+    }
+    text.push(Line::from(vec![
+        button("Yes", yes),
+        Span::raw("   "),
+        button("No", !yes),
+    ]));
+    let height = Constraint::Length(text.len() as u16 + 2);
+    let area = frame.area().centered(Constraint::Length(width), height);
+    frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(text).centered().block(
             Block::bordered()
-                .border_style(Style::new().fg(Color::Yellow))
+                .border_style(Style::new().fg(border))
                 .title(title.to_string()),
         ),
         area,
@@ -2739,40 +2766,17 @@ fn render_modal(
             let block = Block::bordered().title(format!(" Debug {pod} "));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
-        Modal::Delete { names, kind, yes } => {
-            let area = frame
-                .area()
-                .centered(Constraint::Percentage(50), Constraint::Length(5));
-            frame.render_widget(Clear, area);
-            let button = |label: &str, focused: bool| {
-                let style = if focused {
-                    Style::new().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::new()
-                };
-                Span::styled(format!(" {label} "), style)
-            };
-            let text = vec![
-                Line::from(match names.as_slice() {
-                    [name] => format!("Delete {kind} \"{name}\"?"),
-                    _ => format!("Delete {} {kind}?", names.len()),
-                }),
-                Line::raw(""),
-                Line::from(vec![
-                    button("Yes", *yes),
-                    Span::raw("   "),
-                    button("No", !*yes),
-                ]),
-            ];
-            frame.render_widget(
-                Paragraph::new(text).centered().block(
-                    Block::bordered()
-                        .border_style(Style::new().fg(Color::Red))
-                        .title(" Delete (y/n, Enter) "),
-                ),
-                area,
-            );
-        }
+        Modal::Delete { names, kind, yes } => render_confirm(
+            frame,
+            " Delete (y/n, Enter) ",
+            match names.as_slice() {
+                [name] => format!("Delete {kind} \"{name}\"?"),
+                _ => format!("Delete {} {kind}?", names.len()),
+            },
+            "",
+            *yes,
+            Color::Red,
+        ),
         Modal::Help(hints) => {
             let area = frame.area().centered(
                 Constraint::Length(40),
@@ -3116,6 +3120,7 @@ fn render_modal(
             format!("Sync Application \"{key}\"?"),
             "applies the target revision to the cluster",
             *yes,
+            Color::Yellow,
         ),
         Modal::Notice(text) => {
             let text = sanitize::clean(&tidy_error(text));
@@ -3180,6 +3185,7 @@ fn render_modal(
                 "server-side apply, as previewed"
             },
             *yes,
+            Color::Yellow,
         ),
         Modal::HelmRollback {
             namespace,
@@ -3194,6 +3200,7 @@ fn render_modal(
             )),
             "runs `helm rollback`, hooks included",
             *yes,
+            Color::Yellow,
         ),
         Modal::Rollback { of, to, yes } => render_confirm(
             frame,
@@ -3204,6 +3211,7 @@ fn render_modal(
             ),
             &format!("images: {}", to.images),
             *yes,
+            Color::Yellow,
         ),
         Modal::Trigger { key, yes } => render_confirm(
             frame,
@@ -3211,6 +3219,7 @@ fn render_modal(
             format!("Run CronJob \"{key}\" now?"),
             "creates a Job from its template",
             *yes,
+            Color::Yellow,
         ),
         Modal::Contexts {
             query,

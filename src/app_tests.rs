@@ -1184,3 +1184,22 @@ fn helm_and_issues_can_be_the_first_screen() {
         }
     });
 }
+
+#[test]
+fn a_delete_names_the_whole_object() {
+    with_app(false, |h| {
+        h.row("apps");
+        let name = format!(
+            "kube-system/{}-7d9f8b6c5d-abcde",
+            "very-long-deployment-name".repeat(4)
+        );
+        h.app.modal = Some(Modal::Delete {
+            names: vec![name],
+            kind: "pod".into(),
+            yes: false,
+        });
+        h.frame();
+        assert!(h.screen().contains("7d9f8b6c5d-abcde\"?"), "{}", h.screen());
+        assert!(h.screen().contains(" Yes "), "{}", h.screen());
+    });
+}

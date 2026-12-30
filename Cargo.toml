@@ -27,6 +27,7 @@ tokio = { version = "1.54.1", features = [
   "io-util",
   "signal",
 ] }
+unicode-width = "0.2"
 
 [profile.release]
 lto = "thin"
