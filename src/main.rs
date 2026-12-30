@@ -5914,9 +5914,19 @@ impl<'a> App<'a> {
                 }
                 Some(generic_view::Action::Open { targets, path }) => {
                     let types = resource_types.get();
-                    let found = targets
-                        .into_iter()
-                        .find_map(|t| Some((resources::find(&types, t.group, t.plural)?, t.keep)));
+                    let found = targets.iter().find_map(|t| {
+                        let info = resources::find(&types, t.group, t.plural)?;
+                        Some((info, t.keep.clone()))
+                    });
+                    if let Some((info, _)) = &found {
+                        let served = |t: &net_panes::Target| {
+                            resources::find(&types, t.group, t.plural).is_some()
+                        };
+                        let more = net_panes::other_routes(&targets, &info.name, served);
+                        if !more.is_empty() {
+                            self.message = format!("may also have routes in {}", more.join(", "));
+                        }
+                    }
                     match found {
                         Some((info, keep)) => {
                             let mut view = open_generic(client, rt, tx, self.activity, info, None, self.state.sort.resource);
