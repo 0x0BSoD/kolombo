@@ -19,7 +19,7 @@ Kolombo reads your kubeconfig the same way `kubectl` does and uses its current c
 - **Networking and Gateway API** panes (Ingress, IngressClass, NetworkPolicy, GatewayClass, Gateway,
   ListenerSet, HTTPRoute and the other routes, ReferenceGrant, BackendTLSPolicy). `Enter` walks down
   the hierarchy: GatewayClass → Gateway → ListenerSet → HTTPRoute → Service → Pods (`r` on a Gateway
-  or ListenerSet jumps straight to its routes). `Esc` climbs back one level at a time.
+  or ListenerSet jumps straight to its routes; if it has several types of them, HTTPRoutes). `Esc` climbs back one level at a time.
 - **Argo CD** (Application, ApplicationSet, AppProject): `Enter` goes AppProject → ApplicationSets →
   Applications (`r` on a project lists its Applications directly); `Enter` on an Application opens its
   **resource tree** (managed resources, and under workloads the ReplicaSets, Jobs and Pods they own).

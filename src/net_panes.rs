@@ -183,11 +183,32 @@ pub(crate) fn target(
     }
 }
 
-fn routes_to(kinds: &'static [&'static str], ns: String, name: String) -> Target {
-    target(GATEWAY_GROUP, "httproutes", move |r| {
-        let own = r.namespace().unwrap_or_default();
-        arr(&r.data["spec"]["parentRefs"]).any(|p| points_at(p, &own, kinds, &ns, &name))
-    })
+/// The types of route a Gateway or ListenerSet `o` can have; the first one the cluster serves opens.
+/// Those that a listener with routes takes come first, else HTTPRoute.
+fn routes_to(kinds: &'static [&'static str], o: &DynamicObject) -> Vec<Target> {
+    const ROUTES: [(&str, &str); 5] = [
+        ("HTTPRoute", "httproutes"),
+        ("GRPCRoute", "grpcroutes"),
+        ("TLSRoute", "tlsroutes"),
+        ("TCPRoute", "tcproutes"),
+        ("UDPRoute", "udproutes"),
+    ];
+    let used: Vec<&str> = arr(&o.data["status"]["listeners"])
+        .filter(|l| l["attachedRoutes"].as_u64() > Some(0))
+        .flat_map(|l| arr(&l["supportedKinds"]))
+        .map(|k| s(&k["kind"]))
+        .collect();
+    let (mut plurals, rest): (Vec<_>, Vec<_>) =
+        ROUTES.iter().partition(|(kind, _)| used.contains(kind));
+    plurals.extend(rest);
+    let to = |(_, plural): (&str, &'static str)| {
+        let (ns, name) = (o.namespace().unwrap_or_default(), o.name_any());
+        target(GATEWAY_GROUP, plural, move |r| {
+            let own = r.namespace().unwrap_or_default();
+            arr(&r.data["spec"]["parentRefs"]).any(|p| points_at(p, &own, kinds, &ns, &name))
+        })
+    };
+    plurals.into_iter().map(to).collect()
 }
 
 fn services(wanted: HashSet<(String, String)>) -> Target {
@@ -240,13 +261,14 @@ pub fn enter(w: Pane, o: &DynamicObject) -> Option<Hop> {
                     &name1,
                 )
             };
-            vec![
+            let mut next = vec![
                 target(GATEWAY_GROUP, "listenersets", listener_sets.clone()),
                 target(GATEWAY_X_GROUP, "xlistenersets", listener_sets),
-                routes_to(&["Gateway"], ns, name),
-            ]
+            ];
+            next.extend(routes_to(&["Gateway"], o));
+            next
         }
-        Pane::ListenerSet => vec![routes_to(&["ListenerSet", "XListenerSet"], ns, name)],
+        Pane::ListenerSet => routes_to(&["ListenerSet", "XListenerSet"], o),
         Pane::Route => vec![services(route_services(o))],
         Pane::Ingress => vec![services(ingress_services(o))],
         Pane::CronJob => {
@@ -276,14 +298,9 @@ pub fn routes(w: Pane, o: &DynamicObject) -> Option<Hop> {
     if w == Pane::AppProject {
         return crate::argo_panes::related(w, o);
     }
-    let (ns, name) = (o.namespace().unwrap_or_default(), o.name_any());
     match w {
-        Pane::Gateway => Some(Hop::Open(vec![routes_to(&["Gateway"], ns, name)])),
-        Pane::ListenerSet => Some(Hop::Open(vec![routes_to(
-            &["ListenerSet", "XListenerSet"],
-            ns,
-            name,
-        )])),
+        Pane::Gateway => Some(Hop::Open(routes_to(&["Gateway"], o))),
+        Pane::ListenerSet => Some(Hop::Open(routes_to(&["ListenerSet", "XListenerSet"], o))),
         _ => None,
     }
 }
@@ -724,12 +741,22 @@ fn rule_lines(o: &DynamicObject) -> Vec<Vec<Span<'static>>> {
 /// Each parentRef with what its controller said about it.
 fn parent_lines(o: &DynamicObject) -> Vec<Vec<Span<'static>>> {
     let answers: Vec<&Value> = arr(&o.data["status"]["parents"]).collect();
+    let own = o.namespace().unwrap_or_default();
+    let id = |p: &Value| {
+        let or = |v: &Value, default: &str| v.as_str().unwrap_or(default).to_string();
+        (
+            or(&p["group"], GATEWAY_GROUP),
+            or(&p["kind"], "Gateway"),
+            or(&p["namespace"], &own),
+            text(&p["name"]),
+        )
+    };
     arr(&o.data["spec"]["parentRefs"])
         .map(|p| {
             let a = answers.iter().find(|a| {
-                s(&a["parentRef"]["name"]) == s(&p["name"])
-                    && (p["sectionName"].is_null()
-                        || a["parentRef"]["sectionName"] == p["sectionName"])
+                let to = &a["parentRef"];
+                let same = |field: &str| p[field].is_null() || to[field] == p[field];
+                id(to) == id(p) && same("sectionName") && same("port")
             });
             let mut v = vec![Span::raw(format!("{}  ", parent_label(p)))];
             match a {
@@ -1013,7 +1040,7 @@ mod tests {
         // Enter on a gateway tries ListenerSets first (both groups), then routes
         let chain = open(enter(Pane::Gateway, &gw));
         assert_eq!(
-            chain.iter().map(|t| t.plural).collect::<Vec<_>>(),
+            chain.iter().map(|t| t.plural).take(3).collect::<Vec<_>>(),
             ["listenersets", "xlistenersets", "httproutes"]
         );
         let ls = |parent: &str| {
@@ -1153,5 +1180,40 @@ mod tests {
         assert_eq!(status(Pane::Route, &bad), "UnresolvedRefs");
         let none = obj(r#"{"apiVersion": "x/v1", "kind": "HTTPRoute", "metadata": {"name": "r"}}"#);
         assert_eq!(status(Pane::Route, &none), "Pending");
+    }
+
+    #[test]
+    fn a_route_shows_the_answer_of_each_parent() {
+        let route: DynamicObject = serde_yaml_ng::from_str(
+            r#"{metadata: {name: r, namespace: a}, spec: {parentRefs: [{name: gw}, {name: gw, namespace: b}]},
+            status: {parents: [{parentRef: {name: gw, namespace: a}, conditions: [{type: Accepted, status: "True"}]},
+                               {parentRef: {name: gw, namespace: b}, conditions: [{type: Accepted, status: "False"}]}]}}"#,
+        )
+        .unwrap();
+        let lines = parent_lines(&route);
+        let (good, bad) = (mark(true), mark(false));
+        assert!(lines[0].contains(&good) && !lines[0].contains(&bad));
+        assert!(lines[1].contains(&bad) && !lines[1].contains(&good));
+    }
+
+    #[test]
+    fn a_gateway_opens_the_type_of_route_it_has() {
+        let first = |listeners: &str| {
+            let gw: DynamicObject = serde_yaml_ng::from_str(&format!(
+                "{{metadata: {{name: g, namespace: a}}, status: {{listeners: {listeners}}}}}"
+            ))
+            .unwrap();
+            let Some(Hop::Open(targets)) = routes(Pane::Gateway, &gw) else {
+                panic!("no hop");
+            };
+            targets[0].plural
+        };
+        assert_eq!(first("[]"), "httproutes");
+        assert_eq!(
+            first(
+                "[{attachedRoutes: 0, supportedKinds: [{kind: HTTPRoute}]}, {attachedRoutes: 2, supportedKinds: [{kind: TCPRoute}]}]"
+            ),
+            "tcproutes"
+        );
     }
 }
