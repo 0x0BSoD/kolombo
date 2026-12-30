@@ -10,7 +10,6 @@ use k8s_openapi::{
         batch::v1::Job,
         core::v1::Pod,
     },
-    serde::Deserialize,
     serde_json::Value,
 };
 use kube::{
@@ -445,10 +444,29 @@ pub fn argo_tree(app: &DynamicObject, w: &World) -> Tree {
     }
 }
 
+/// Each document of a manifest, None for one that is not valid YAML. They are parsed one by one:
+/// serde_yaml's own iterator returns the same syntax error forever.
+fn documents(manifest: &str) -> Vec<Option<Value>> {
+    let mut parts = vec![String::new()];
+    for line in manifest.lines() {
+        // at the start of a line this is always a separator: block text is indented
+        let rest = line.strip_prefix("---");
+        if rest.is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t'])) {
+            parts.push(String::new());
+        }
+        let part = parts.last_mut().expect("starts with one part");
+        part.push_str(line);
+        part.push('\n');
+    }
+    let parse = |part: &String| serde_yaml_ng::from_str(part).ok();
+    parts.iter().map(parse).collect()
+}
+
 /// (kind, name, namespace) of every object in a rendered Helm manifest.
 pub fn manifest_refs(manifest: &str, release_ns: &str) -> Vec<(String, String, String)> {
-    serde_yaml_ng::Deserializer::from_str(manifest)
-        .filter_map(|doc| Value::deserialize(doc).ok())
+    documents(manifest)
+        .into_iter()
+        .flatten()
         .filter(|v| v["kind"].is_string() && v["metadata"]["name"].is_string())
         .map(|v| {
             (
@@ -501,14 +519,17 @@ pub fn helm_tree(src: &Source, w: &World) -> Tree {
         s => s.into(),
     };
     root.children = kids;
-    Tree {
-        header: vec![
-            ("Chart".into(), chart.clone()),
-            ("Status".into(), status.clone()),
-            ("Namespace".into(), ns.clone()),
-        ],
-        root,
+    let mut header = vec![
+        ("Chart".into(), chart.clone()),
+        ("Status".into(), status.clone()),
+        ("Namespace".into(), ns.clone()),
+    ];
+    let unreadable = documents(manifest).iter().filter(|d| d.is_none()).count();
+    if unreadable > 0 {
+        let what = format!("{unreadable} part(s) of the manifest: not valid YAML");
+        header.push(("Not shown".into(), what));
     }
+    Tree { header, root }
 }
 
 async fn build(client: &Client, src: &Source) -> Result<Tree, String> {
@@ -988,5 +1009,30 @@ mod tests {
         world.unlisted.insert("Deployment".into());
         assert_eq!(state(&world, "a"), "Healthy");
         assert_eq!(state(&world, "b"), "Unknown");
+    }
+
+    #[test]
+    fn a_broken_document_does_not_hide_or_hang_the_rest() {
+        let source = |manifest: &str| Source::Helm {
+            ns: "web".into(),
+            name: "r".into(),
+            chart: "c-1".into(),
+            status: "deployed".into(),
+            revision: 1,
+            manifest: manifest.into(),
+        };
+        let good =
+            |name: &str| format!("---\n# Source: x\nkind: Service\nmetadata: {{name: {name}}}\n");
+        let broken = format!("{}---\na: [1\n{}", good("a"), good("b"));
+        let tree = helm_tree(&source(&broken), &World::default());
+        let names: Vec<_> = tree.root.children.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(
+            tree.header
+                .iter()
+                .any(|(k, v)| k == "Not shown" && v.starts_with("1 "))
+        );
+        let fine = helm_tree(&source(&good("a")), &World::default());
+        assert!(fine.header.iter().all(|(k, _)| k != "Not shown"));
     }
 }
