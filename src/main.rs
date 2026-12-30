@@ -4665,6 +4665,10 @@ impl<'a> App<'a> {
             && l.is_full()
         {
             l.render(frame, frame.area(), status);
+            // it takes the keys, so it must be seen
+            if let Some(m) = &self.modal {
+                render_modal(frame, m, ns_matches, res_matches);
+            }
             return;
         }
         render_header(frame, head, info, crumbs);

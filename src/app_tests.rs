@@ -1038,3 +1038,20 @@ fn f_on_a_pod_without_a_node_says_so() {
         assert!(h.screen().contains("not scheduled"), "{}", h.screen());
     });
 }
+
+#[test]
+fn popups_show_over_fullscreen_logs() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Char('l'));
+        h.key(KeyCode::Char('f'));
+        h.app.modal = Some(Modal::Quit {
+            forwards: 1,
+            ops: vec!["draining n1".into()],
+        });
+        h.frame();
+        assert!(h.screen().contains("draining n1"), "{}", h.screen());
+    });
+}
