@@ -236,31 +236,18 @@ fn short_image(image: &str) -> String {
     }
 }
 
-/// CPU quantity ("250m", "1", "0.5", "1234567n") -> millicores.
-fn parse_cpu(q: &str) -> Option<u64> {
-    let (num, per_milli) = if let Some(n) = q.strip_suffix('n') {
-        (n, 1e-6)
-    } else if let Some(n) = q.strip_suffix('u') {
-        (n, 1e-3)
-    } else if let Some(n) = q.strip_suffix('m') {
-        (n, 1.0)
-    } else {
-        (q, 1000.0)
-    };
-    num.parse::<f64>()
-        .ok()
-        .map(|v| (v * per_milli).round() as u64)
-}
-
-/// Memory quantity ("128Mi", "1G", "1048576") -> bytes.
-fn parse_mem(q: &str) -> Option<u64> {
-    const UNITS: [(&str, f64); 12] = [
+/// A Kubernetes quantity ("250m", "1.5", "128Mi", "1e3") as a plain number.
+fn quantity(q: &str) -> Option<f64> {
+    const UNITS: [(&str, f64); 15] = [
         ("Ki", 1024.0),
         ("Mi", 1048576.0),
         ("Gi", 1073741824.0),
         ("Ti", 1099511627776.0),
         ("Pi", 1125899906842624.0),
         ("Ei", 1152921504606846976.0),
+        ("n", 1e-9),
+        ("u", 1e-6),
+        ("m", 1e-3),
         ("k", 1e3),
         ("M", 1e6),
         ("G", 1e9),
@@ -268,11 +255,21 @@ fn parse_mem(q: &str) -> Option<u64> {
         ("P", 1e15),
         ("E", 1e18),
     ];
-    let (num, mult) = UNITS
+    let (num, unit) = UNITS
         .iter()
-        .find_map(|(suffix, m)| q.strip_suffix(suffix).map(|n| (n, *m)))
+        .find_map(|(suffix, unit)| q.strip_suffix(suffix).map(|n| (n, *unit)))
         .unwrap_or((q, 1.0));
-    num.parse::<f64>().ok().map(|v| (v * mult) as u64)
+    num.parse::<f64>().ok().map(|v| v * unit)
+}
+
+/// CPU quantity -> millicores.
+fn parse_cpu(q: &str) -> Option<u64> {
+    quantity(q).map(|cores| (cores * 1000.0).round() as u64)
+}
+
+/// Memory quantity -> bytes.
+fn parse_mem(q: &str) -> Option<u64> {
+    quantity(q).map(|bytes| bytes.round() as u64)
 }
 
 fn cpu_text(milli: Option<u64>) -> String {
@@ -321,21 +318,40 @@ fn mem_text(bytes: Option<u64>) -> String {
     }
 }
 
-/// Sum of one resource over all containers; None when no container sets it.
+/// What the pod as a whole asks for, or may use, of one resource: its containers and sidecars
+/// together, or more if an init container needs more while it runs. None when no container sets it.
+/// One container without a limit leaves the pod without one.
 fn sum_resource(pod: &Pod, limits: bool, key: &str, parse: fn(&str) -> Option<u64>) -> Option<u64> {
-    pod.spec
-        .iter()
-        .flat_map(|s| &s.containers)
-        .filter_map(|c| {
-            let r = c.resources.as_ref()?;
-            let map = if limits {
-                r.limits.as_ref()
-            } else {
-                r.requests.as_ref()
-            }?;
-            parse(&map.get(key)?.0)
-        })
-        .reduce(|a, b| a + b)
+    let spec = pod.spec.as_ref()?;
+    let amount = |c: &Container| {
+        let r = c.resources.as_ref()?;
+        let map = if limits { &r.limits } else { &r.requests }.as_ref()?;
+        parse(&map.get(key)?.0)
+    };
+    // an init container that restarts forever is a sidecar: it stays
+    let sidecar = |c: &Container| c.restart_policy.as_deref() == Some("Always");
+    let mut total: Option<u64> = None;
+    let mut unlimited = false;
+    let mut peak = 0; // while the init containers run, one by one, next to the sidecars so far
+    for c in spec.init_containers.iter().flatten() {
+        let own = amount(c);
+        if sidecar(c) {
+            unlimited |= own.is_none();
+            total = own.map(|n| n + total.unwrap_or(0)).or(total);
+        } else {
+            peak = peak.max(own.unwrap_or(0) + total.unwrap_or(0));
+        }
+    }
+    for own in spec.containers.iter().map(amount) {
+        unlimited |= own.is_none();
+        total = own.map(|n| n + total.unwrap_or(0)).or(total);
+    }
+    if limits && unlimited {
+        return None;
+    }
+    let total = (peak > 0).then_some(peak).max(total)?;
+    let overhead = spec.overhead.as_ref().and_then(|o| parse(&o.get(key)?.0));
+    Some(total + overhead.unwrap_or(0))
 }
 
 /// The pod-only columns of the list.
@@ -7281,5 +7297,45 @@ mod tests {
             _ => page("all", ""),
         });
         assert_eq!(names(expired).await, ["all"]);
+    }
+
+    #[test]
+    fn quantities_have_every_suffix() {
+        assert_eq!(
+            (parse_mem("512m"), parse_mem("128974848000m")),
+            (Some(1), Some(128974848))
+        );
+        assert_eq!(
+            (parse_cpu("2k"), parse_cpu("1234567n")),
+            (Some(2_000_000), Some(1))
+        );
+        assert_eq!(
+            (parse_mem("1e3"), parse_mem("1.5Gi")),
+            (Some(1000), Some(1610612736))
+        );
+        assert_eq!((parse_cpu("x"), parse_mem("Mi")), (None, None));
+    }
+
+    #[test]
+    fn a_pod_adds_up_the_way_the_scheduler_counts() {
+        let cpu = |spec: &str, limits| {
+            let pod: Pod = serde_yaml_ng::from_str(&format!("{{spec: {spec}}}")).unwrap();
+            sum_resource(&pod, limits, "cpu", parse_cpu)
+        };
+        let sidecar = "{name: s, restartPolicy: Always, resources: {requests: {cpu: 100m}, limits: {cpu: 100m}}}";
+        let app = "{name: a, resources: {requests: {cpu: 200m}, limits: {cpu: 500m}}}";
+        let pod =
+            format!("{{initContainers: [{sidecar}], containers: [{app}], overhead: {{cpu: 10m}}}}");
+        assert_eq!((cpu(&pod, false), cpu(&pod, true)), (Some(310), Some(610)));
+        let init = "{name: i, resources: {requests: {cpu: 1}}}";
+        let pod = format!("{{initContainers: [{sidecar}, {init}], containers: [{app}]}}");
+        assert_eq!(
+            cpu(&pod, false),
+            Some(1100),
+            "the init container needs the most"
+        );
+        let pod = format!("{{initContainers: [{sidecar}], containers: [{app}, {{name: b}}]}}");
+        assert_eq!((cpu(&pod, false), cpu(&pod, true)), (Some(300), None));
+        assert_eq!(cpu("{containers: [{name: b}]}", false), None);
     }
 }
