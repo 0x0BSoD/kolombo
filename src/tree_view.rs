@@ -93,8 +93,8 @@ where
         + std::fmt::Debug,
     K: kube::Resource<Scope = kube::core::NamespaceResourceScope>,
 {
-    Api::<K>::namespaced(client.clone(), ns)
-        .list(&ListParams::default())
+    let api = Api::<K>::namespaced(client.clone(), ns);
+    crate::answered(api.list(&ListParams::default()))
         .await
         .map(|l| l.items)
         .unwrap_or_else(|_| {

@@ -241,10 +241,8 @@ async fn list<K>(client: &Client, what: &str, errors: &mut Vec<String>) -> Vec<K
 where
     K: Resource<DynamicType = ()> + Clone + DeserializeOwned + Debug,
 {
-    match Api::<K>::all(client.clone())
-        .list(&ListParams::default())
-        .await
-    {
+    let api = Api::<K>::all(client.clone());
+    match crate::answered(api.list(&ListParams::default())).await {
         Ok(l) => l.items,
         Err(e) => {
             errors.push(crate::tidy_error(&format!("{what}: {e}")));
@@ -1023,5 +1021,15 @@ mod tests {
             ),
             ("ab c", "R", "p")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_request_without_an_answer_does_not_stop_the_poll() {
+        let client = crate::fake::client(|uri| {
+            (!uri.starts_with("/api/v1/pods")).then(|| crate::fake::list("Any", &[]))
+        });
+        let errors = fetch(&client).await.errors;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("pods") && errors[0].contains("timed out"));
     }
 }

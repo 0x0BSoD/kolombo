@@ -414,6 +414,22 @@ type History = HashMap<(String, String), VecDeque<Usage>>;
 
 /// Ask metrics-server (metrics.k8s.io) for every pod of a namespace: pod -> usage per container.
 /// There are no typed structs for it in k8s-openapi, so read it as a dynamic object.
+/// How long a poll waits for one answer. The client itself has no limit: watches and log streams
+/// share it. Without one here, a request lost to a dropped VPN would stop the polling for good.
+const ANSWER_LIMIT: Duration = Duration::from_secs(30);
+
+async fn answered<T>(
+    request: impl Future<Output = Result<T, kube::Error>>,
+) -> Result<T, kube::Error> {
+    match tokio::time::timeout(ANSWER_LIMIT, request).await {
+        Ok(answer) => answer,
+        Err(_) => {
+            let why = format!("timed out: no answer in {}s", ANSWER_LIMIT.as_secs());
+            Err(kube::Error::Service(why.into()))
+        }
+    }
+}
+
 async fn fetch_metrics(
     client: &Client,
     ns: Option<&str>,
@@ -424,7 +440,7 @@ async fn fetch_metrics(
         Some(ns) => Api::namespaced_with(client.clone(), ns, &resource),
         None => Api::all_with(client.clone(), &resource),
     };
-    let list = api.list(&ListParams::default()).await?;
+    let list = answered(api.list(&ListParams::default())).await?;
     Ok(list
         .items
         .iter()

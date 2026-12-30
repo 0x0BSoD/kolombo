@@ -188,11 +188,11 @@ async fn probe(client: &Client) -> Probe {
     let mut out = Vec::new();
     let mut failed = Vec::new();
     let mut listed = true;
-    match client.list_core_api_resources("v1").await {
+    match crate::answered(client.list_core_api_resources("v1")).await {
         Ok(core) => collect(core, &mut out),
         Err(_) => listed = false,
     }
-    match client.list_api_groups().await {
+    match crate::answered(client.list_api_groups()).await {
         Ok(groups) => {
             let versions: Vec<(String, String)> = groups
                 .groups
@@ -207,7 +207,7 @@ async fn probe(client: &Client) -> Probe {
             let lists = futures::future::join_all(
                 versions
                     .iter()
-                    .map(|(_, v)| client.list_api_group_resources(v)),
+                    .map(|(_, v)| crate::answered(client.list_api_group_resources(v))),
             )
             .await;
             for ((group, _), list) in versions.into_iter().zip(lists) {

@@ -123,8 +123,7 @@ pub async fn fetch_usage(client: &Client) -> Result<HashMap<String, Usage>, kube
         client.clone(),
         &ApiResource::from_gvk_with_plural(&gvk, "nodes"),
     );
-    Ok(api
-        .list(&ListParams::default())
+    Ok(crate::answered(api.list(&ListParams::default()))
         .await?
         .items
         .iter()

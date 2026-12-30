@@ -232,14 +232,13 @@ impl HelmView {
             let all: Api<Secret> = Api::all(client.clone());
             let params = ListParams::default().labels("owner=helm");
             loop {
-                let mut found = all.list(&params).await;
+                let mut found = crate::answered(all.list(&params)).await;
                 // Not allowed to list Secrets cluster-wide: fall back to the namespace the user is in.
                 if let (Err(kube::Error::Api(status)), Some(ns)) = (&found, &namespace)
                     && status.code == 403
                 {
-                    found = Api::<Secret>::namespaced(client.clone(), ns)
-                        .list(&params)
-                        .await;
+                    let one = Api::<Secret>::namespaced(client.clone(), ns);
+                    found = crate::answered(one.list(&params)).await;
                 }
                 *out.lock().unwrap() = match found {
                     // decoding gunzips every newest revision: keep it off the UI thread
