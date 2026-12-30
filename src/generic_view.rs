@@ -353,10 +353,7 @@ impl GenericView {
 
     #[cfg(test)]
     pub fn highlighted(&self) -> Option<String> {
-        let items = self.items();
-        let visible = visible_items(&items, &self.list, &SkimMatcherV2::default());
-        let row = self.list.table.selected()?;
-        visible.get(row).map(|i| i.name.clone())
+        self.list.highlighted()
     }
 
     pub fn store(&self) -> &Store<DynamicObject> {
@@ -609,6 +606,8 @@ impl GenericView {
         }
         let matcher = SkimMatcherV2::default();
         let visible = visible_items(&items, &self.list, &matcher);
+        self.list
+            .show(visible.iter().map(|i| i.name.clone()).collect());
         let snapshot = self.usage.as_ref().map(|u| u.lock().unwrap().clone());
         let table = self.table();
         let kind = match (snapshot.as_ref(), panes::kind_of(&self.info), &table) {
@@ -660,26 +659,6 @@ impl GenericView {
                 group,
             ))
         });
-    }
-
-    /// The key of the highlighted row, in the order the list shows.
-    fn selected(&self) -> Option<String> {
-        let items = self.items();
-        let matcher = SkimMatcherV2::default();
-        let visible = visible_items(&items, &self.list, &matcher);
-        self.list
-            .table
-            .selected()
-            .and_then(|i| visible.get(i))
-            .map(|n| n.name.clone())
-    }
-
-    /// Bulk targets: the marked rows on screen, else the highlighted one.
-    fn targets(&self, selected: Option<String>) -> Vec<String> {
-        let items = self.items();
-        let matcher = SkimMatcherV2::default();
-        let visible = visible_items(&items, &self.list, &matcher);
-        self.list.targets(selected, &visible)
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -776,10 +755,11 @@ impl GenericView {
             }
             return None;
         }
-        let selected = self.selected();
+        // what was on screen when the key was pressed, not what the store holds by now
+        let selected = self.list.highlighted();
         match key.code {
             KeyCode::Char('d') if ctrl => {
-                let keys = self.targets(selected);
+                let keys = self.list.targets(selected);
                 return (!keys.is_empty()).then_some(Action::Delete(keys));
             }
             KeyCode::Char(' ') => {
@@ -789,13 +769,7 @@ impl GenericView {
                 }
             }
             KeyCode::Char('a') if ctrl => {
-                let items = self.items();
-                let matcher = SkimMatcherV2::default();
-                let keys: Vec<String> = visible_items(&items, &self.list, &matcher)
-                    .iter()
-                    .map(|i| i.name.clone())
-                    .collect();
-                self.list.marked.extend(keys);
+                self.list.marked.extend(self.list.shown.iter().cloned());
             }
             KeyCode::Esc if !self.list.marked.is_empty() => self.list.marked.clear(),
             KeyCode::Char('f') if ctrl && self.is_service() => {
@@ -839,11 +813,11 @@ impl GenericView {
                 return selected.and_then(|k| self.hop(&k, true));
             }
             KeyCode::Char('c') if node => {
-                let keys = self.targets(selected);
+                let keys = self.list.targets(selected);
                 return (!keys.is_empty()).then_some(Action::Cordon(keys));
             }
             KeyCode::Char('u') if node => {
-                let keys = self.targets(selected);
+                let keys = self.list.targets(selected);
                 return (!keys.is_empty()).then_some(Action::Uncordon(keys));
             }
             KeyCode::Char('C') if node => return selected.map(Action::Drain),

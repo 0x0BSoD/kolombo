@@ -1782,6 +1782,8 @@ struct ListView {
     sort_col: Column,
     ascending: bool,
     marked: HashSet<String>, // list keys picked with Space; bulk actions apply to these
+    shown: Vec<String>, // keys of the rows on screen, top to bottom: what a key press refers to
+    shown_by: Option<(String, Column, bool)>, // the query and sort that gave `shown`
 }
 
 impl ListView {
@@ -1793,6 +1795,8 @@ impl ListView {
             sort_col: sort.column,
             ascending: sort.ascending,
             marked: HashSet::new(),
+            shown: Vec::new(),
+            shown_by: None,
         }
     }
 
@@ -1810,6 +1814,28 @@ impl ListView {
         }
     }
 
+    /// Take in the rows about to be drawn. The highlight stays on its object when rows move around
+    /// it; a new search or sort order keeps the position instead.
+    fn show(&mut self, keys: Vec<String>) {
+        let by = Some((self.query.clone(), self.sort_col, self.ascending));
+        let at = self.table.selected().unwrap_or(0);
+        let followed = (self.shown_by == by)
+            .then(|| self.highlighted())
+            .flatten()
+            .and_then(|key| keys.iter().position(|k| *k == key));
+        let last = keys.len().checked_sub(1);
+        self.table
+            .select(last.map(|last| followed.unwrap_or(at).min(last)));
+        self.shown = keys;
+        self.shown_by = by;
+    }
+
+    /// The key of the highlighted row, as last drawn. Moving past the end stays on the last row.
+    fn highlighted(&self) -> Option<String> {
+        let last = self.shown.len().checked_sub(1)?;
+        Some(self.shown[self.table.selected()?.min(last)].clone())
+    }
+
     /// Drop marks of objects that are gone from the list.
     fn prune(&mut self, items: &[Item]) {
         if !self.marked.is_empty() {
@@ -1820,14 +1846,15 @@ impl ListView {
 
     /// What a bulk action applies to: the marked keys that are on screen (sorted), else the
     /// highlighted one. Marks hidden by the search filter are never acted on unseen.
-    fn targets(&self, highlighted: Option<String>, visible: &[&Item]) -> Vec<String> {
+    fn targets(&self, highlighted: Option<String>) -> Vec<String> {
         if self.marked.is_empty() {
             return highlighted.into_iter().collect();
         }
-        let mut keys: Vec<String> = visible
+        let mut keys: Vec<String> = self
+            .shown
             .iter()
-            .filter(|i| self.marked.contains(&i.name))
-            .map(|i| i.name.clone())
+            .filter(|k| self.marked.contains(*k))
+            .cloned()
             .collect();
         keys.sort();
         keys
@@ -3406,14 +3433,20 @@ fn visible_items<'a>(items: &'a [Item], list: &ListView, matcher: &SkimMatcherV2
     let mut visible = filter(items, &list.query, matcher);
     // With a text query, fuzzy rank wins; otherwise apply the chosen sort.
     if list.query.is_empty() || selector::is_selector(&list.query) {
-        visible.sort_by(|a, b| match list.sort_col {
-            Column::Name => a.name.cmp(&b.name),
-            Column::Status => a.status.cmp(&b.status),
-            Column::Age => b.created.cmp(&a.created), // newer = younger = "smaller" age
+        visible.sort_by(|a, b| {
+            let order = match list.sort_col {
+                Column::Name => a.name.cmp(&b.name),
+                Column::Status => a.status.cmp(&b.status),
+                Column::Age => b.created.cmp(&a.created), // newer = younger = "smaller" age
+            };
+            let order = if list.ascending {
+                order
+            } else {
+                order.reverse()
+            };
+            // the store has no order of its own: without this, equal rows would trade places
+            order.then_with(|| a.name.cmp(&b.name))
         });
-        if !list.ascending {
-            visible.reverse();
-        }
     }
     visible
 }
@@ -3438,7 +3471,8 @@ fn filter<'a>(items: &'a [Item], query: &str, matcher: &SkimMatcherV2) -> Vec<&'
             None => column_contains(n, &needle).then_some((None, n)),
         })
         .collect();
-    scored.sort_by_key(|s| std::cmp::Reverse(s.0)); // highest score first, None (column hits) last
+    // highest score first, None (column hits) last
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
     scored.into_iter().map(|(_, n)| n).collect()
 }
 
@@ -4546,13 +4580,9 @@ impl<'a> App<'a> {
         level.list.waiting = !listed;
         level.list.prune(&items);
         let order = visible_order(&items, &level.list, &self.matcher);
-        level.list.ensure_selected(order.len());
-        let selected = level
-            .list
-            .table
-            .selected()
-            .and_then(|i| order.get(i))
-            .map(|&i| items[i].name.clone());
+        let keys = order.iter().map(|&i| items[i].name.clone()).collect();
+        level.list.show(keys);
+        let selected = level.list.highlighted();
 
         // Details are looked up live each frame; if the object vanished, go back to the list.
         let details: Option<Details> = level.viewing.as_ref().and_then(|n| match &level.pods {
@@ -6002,7 +6032,7 @@ impl<'a> App<'a> {
         } else {
             match key.code {
                 KeyCode::Char('d') if ctrl => {
-                    let names = list.targets(selected.clone(), &visible);
+                    let names = list.targets(selected.clone());
                     self.modal = (!names.is_empty()).then(|| Modal::Delete {
                         names,
                         kind: kind.clone(),
@@ -6877,34 +6907,58 @@ mod tests {
             sort_col,
             ascending,
             marked: HashSet::new(),
+            shown: Vec::new(),
+            shown_by: None,
         }
     }
 
     #[test]
     fn marks_toggle_prune_and_pick_bulk_targets() {
         let mut l = list(Column::Name, true, "");
-        let all = [
-            item("a", "Running", 1),
-            item("b", "Running", 1),
-            item("c", "Running", 1),
-        ];
-        let vis: Vec<&Item> = all.iter().collect();
+        let show = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        l.shown = show(&["a", "b", "c"]);
         // nothing marked: the highlighted row, or nothing at all
-        assert_eq!(l.targets(Some("a".into()), &vis), ["a"]);
-        assert!(l.targets(None, &vis).is_empty());
+        assert_eq!(l.targets(Some("a".into())), ["a"]);
+        assert!(l.targets(None).is_empty());
         l.toggle("b");
         l.toggle("a");
         l.toggle("c");
         l.toggle("c"); // second Space unmarks
-        assert_eq!(l.targets(Some("z".into()), &vis), ["a", "b"]); // marks win, sorted
+        assert_eq!(l.targets(Some("z".into())), ["a", "b"]); // marks win, sorted
         // "a" is filtered out: it is not acted on unseen; all hidden = no-op
-        assert_eq!(l.targets(Some("z".into()), &vis[1..]), ["b"]);
-        assert!(l.targets(Some("z".into()), &vis[2..]).is_empty());
+        l.shown = show(&["b", "c"]);
+        assert_eq!(l.targets(Some("z".into())), ["b"]);
+        l.shown = show(&["c"]);
+        assert!(l.targets(Some("z".into())).is_empty());
+        l.shown = show(&["a", "b", "c"]);
         // "b" left the cluster
         l.prune(&[item("a", "Running", 1), item("c", "Running", 1)]);
-        assert_eq!(l.targets(None, &vis), ["a"]);
+        assert_eq!(l.targets(None), ["a"]);
         l.marked.clear();
-        assert_eq!(l.targets(Some("z".into()), &vis), ["z"]);
+        assert_eq!(l.targets(Some("z".into())), ["z"]);
+    }
+
+    #[test]
+    fn the_highlight_stays_on_its_object() {
+        let keys = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let mut l = list(Column::Status, true, "");
+        l.show(keys("b c d"));
+        l.table.select(Some(1));
+        l.show(keys("a b c d")); // a row appeared above
+        assert_eq!(l.highlighted().as_deref(), Some("c"));
+        l.table.select_next(); // pressed on "a b c d", drawn after another change
+        l.show(keys("d c b a"));
+        assert_eq!(l.highlighted().as_deref(), Some("d"));
+        l.table.select_last();
+        assert_eq!(l.highlighted().as_deref(), Some("a")); // before it is drawn again
+        l.show(keys("d c b")); // gone: the nearest row
+        assert_eq!(l.highlighted().as_deref(), Some("b"));
+        l.query = "x".into();
+        l.table.select_first();
+        l.show(keys("c d")); // a new search starts at its best match
+        assert_eq!(l.highlighted().as_deref(), Some("c"));
+        l.show(Vec::new());
+        assert_eq!(l.highlighted(), None);
     }
 
     #[test]
@@ -6918,7 +6972,7 @@ mod tests {
         let order = |col, asc| names(&visible_items(&items, &list(col, asc, ""), &m));
         assert_eq!(order(Column::Name, true), ["a", "b", "c"]);
         assert_eq!(order(Column::Name, false), ["c", "b", "a"]);
-        assert_eq!(order(Column::Status, true), ["c", "b", "a"]); // Pending < Running, stable
+        assert_eq!(order(Column::Status, true), ["c", "a", "b"]); // Pending < Running, then by name
         assert_eq!(order(Column::Status, false), ["a", "b", "c"]);
         // Age ascending = youngest first = newest creation time first
         assert_eq!(order(Column::Age, true), ["a", "b", "c"]);
