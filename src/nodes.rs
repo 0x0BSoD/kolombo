@@ -196,8 +196,10 @@ pub fn extra(o: &DynamicObject, usage: Option<&Usage>, pods: usize) -> NodeExtra
         .flatten()
         .map(|c| {
             let kind = c["type"].as_str().unwrap_or_default();
-            // Ready is good when True; the pressure conditions are good when False.
-            let ok = (c["status"].as_str() == Some("True")) == (kind == "Ready");
+            // Ready is good when True; the pressure conditions are good when False. Unknown is
+            // never good: the node stopped reporting.
+            let good = if kind == "Ready" { "True" } else { "False" };
+            let ok = c["status"].as_str() == Some(good);
             let reason = [c["reason"].as_str(), c["message"].as_str()]
                 .into_iter()
                 .flatten()
@@ -322,5 +324,19 @@ mod tests {
                 .any(|l| l.to_string().contains("10.0.0.5"))
         );
         assert_eq!((c.pods, c.pods_alloc), (12, Some(110)));
+    }
+
+    #[test]
+    fn a_condition_nobody_reports_any_more_is_not_good() {
+        let node: DynamicObject = serde_yaml_ng::from_str(
+            r#"{metadata: {name: n}, status: {conditions: [{type: DiskPressure, status: Unknown}, {type: PIDPressure, status: "False"}, {type: Ready, status: Unknown}]}}"#,
+        )
+        .unwrap();
+        let ok: Vec<bool> = extra(&node, None, 0)
+            .conditions
+            .iter()
+            .map(|c| c.ok)
+            .collect();
+        assert_eq!(ok, [false, true, false]);
     }
 }
