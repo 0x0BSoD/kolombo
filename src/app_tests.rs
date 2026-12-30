@@ -95,7 +95,11 @@ fn cluster(forbid_deployments: bool) -> impl FnMut(&str) -> Option<(u16, String)
                 Some((200, CONFIG.replace("settings", "owned")))
             }
             "/api/v1/namespaces/apps/configmaps/owned" if uri.contains('?') => Some(
-                crate::fake::status(409, "Apply failed with 2 conflicts:\\n- .data.first\\n- .data.second"),
+                {
+                    let (code, body) = crate::fake::status(409, "Apply failed with 2 conflicts:\\n- .data.first\\n- .data.second");
+                    let causes = r#""details": {"causes": [{"reason": "FieldManagerConflict", "message": "m", "field": ".data.first"}]}, "code"#;
+                    (code, body.replacen(r#""code"#, causes, 1))
+                },
             ),
             // does not exist: a GET (no query) finds nothing, a PATCH creates it
             "/api/v1/namespaces/apps/configmaps/fresh" if uri.contains('?') => {

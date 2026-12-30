@@ -296,6 +296,14 @@ fn diff(old: &[String], new: &[String]) -> Vec<Shown> {
     shown
 }
 
+fn owned_by_others(e: &kube::core::Status) -> bool {
+    let causes = e.details.iter().flat_map(|d| &d.causes);
+    e.code == 409
+        && causes
+            .into_iter()
+            .any(|c| c.reason == "FieldManagerConflict")
+}
+
 pub struct Preview {
     pub lines: Vec<Shown>,
     pub changes: usize, // objects that would be created or changed, or could not be previewed
@@ -348,7 +356,8 @@ async fn preview(client: &Client, docs: &[Value], default_ns: &str, force: bool)
                     .push((Mark::Head, format!("{}: {what}", target.title)));
                 out.lines.extend(lines);
             }
-            (_, Err(kube::Error::Api(e))) if e.code == 409 => {
+            // any other conflict, such as an old resourceVersion in the file, is not for F to solve
+            (_, Err(kube::Error::Api(e))) if owned_by_others(&e) => {
                 out.conflicts += 1;
                 out.lines.push((
                     Mark::Head,
@@ -764,5 +773,17 @@ spec:
             sent[0].starts_with("/apis/gw.io/v1alpha2/namespaces/default/httproutes/r"),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn only_owned_fields_can_be_taken_over() {
+        let conflict = |details: &str| {
+            let json = format!(r#"{{"code": 409, "reason": "Conflict", "message": "m"{details}}}"#);
+            owned_by_others(&serde_json::from_str(&json).unwrap())
+        };
+        assert!(conflict(
+            r#", "details": {"causes": [{"reason": "FieldManagerConflict", "message": "m", "field": ".data.a"}]}"#
+        ));
+        assert!(!conflict(""), "an old resourceVersion");
     }
 }
