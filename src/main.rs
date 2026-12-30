@@ -3134,7 +3134,8 @@ fn render_modal(
 }
 
 async fn delete_obj<K: Kind>(api: &Api<K>, name: &str) -> String {
-    match api.delete(name, &DeleteParams::default()).await {
+    // as kubectl does: left to the server, a Job's pods would be orphaned instead of deleted
+    match api.delete(name, &DeleteParams::background()).await {
         Ok(_) => format!("{name} deleting"), // namespaces go Terminating first, pods have a grace period
         Err(e) => format!("delete failed: {e}"),
     }

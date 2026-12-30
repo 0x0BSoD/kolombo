@@ -1078,3 +1078,24 @@ fn a_success_does_not_hide_a_failure_of_the_same_batch() {
         assert_eq!(finish(&["d deleting"]), "d deleting");
     });
 }
+
+#[test]
+fn a_delete_is_sent_after_yes_and_takes_the_dependents() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.open("jobs");
+        h.row("nightly");
+        h.ctrl('d');
+        assert!(h.sent.lock().unwrap().is_empty());
+        h.key(KeyCode::Char('y'));
+        let sent = h.sent.clone();
+        h.until("the request", |_, _| !sent.lock().unwrap().is_empty());
+        let (method, uri, body) = sent.lock().unwrap()[0].clone();
+        assert_eq!(method, "DELETE");
+        assert!(uri.contains("/namespaces/apps/jobs/nightly"), "{uri}");
+        assert!(
+            body.contains(r#""propagationPolicy":"Background""#),
+            "{body}"
+        );
+    });
+}
