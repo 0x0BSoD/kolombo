@@ -34,7 +34,7 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph, TableState},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -131,7 +131,7 @@ pub struct GenericView {
     usage: Option<Arc<Mutex<MetricsState>>>, // live node usage, only for the node list
     usage_task: Option<JoinHandle<()>>,
     pods: Option<Store<Pod>>, // every pod of the cluster, only to count them per node
-    _pods_watch: Option<watch::Watch>,
+    pods_watch: Option<watch::Watch>,
     pub loading: u64, // Activity id of the "loading" spinner
     pub list: ListView,
     viewing: Option<String>,
@@ -190,7 +190,7 @@ pub fn dyn_status(o: &DynamicObject) -> String {
 fn dyn_item(
     o: &DynamicObject,
     all: bool,
-    nodes: Option<&HashMap<String, usize>>,
+    nodes: Option<&nodes::PodCounts>,
     workload: Option<panes::Pane>,
 ) -> Item {
     Item {
@@ -213,7 +213,7 @@ fn dyn_item(
         pod: None,
         extra: workload.map(|w| panes::cells(w, o)),
         selectable: Default::default(),
-        node: nodes.map(|counts| nodes::cols(o, counts.get(&o.name_any()).copied().unwrap_or(0))),
+        node: nodes.map(|counts| nodes::cols(o, counts.of(&o.name_any()))),
     }
 }
 
@@ -221,7 +221,7 @@ fn details_of(
     info: &ResourceInfo,
     o: &DynamicObject,
     usage: Option<&crate::Usage>,
-    pods: usize,
+    pods: Option<usize>,
 ) -> Details {
     if nodes::is_nodes(info) {
         return Details {
@@ -321,7 +321,7 @@ impl GenericView {
             usage,
             usage_task,
             pods,
-            _pods_watch: pods_watch,
+            pods_watch,
             loading,
             list: ListView::sorted(sort),
             viewing: None,
@@ -353,24 +353,26 @@ impl GenericView {
 
     #[cfg(test)]
     pub fn highlighted(&self) -> Option<String> {
-        let items = self.items();
-        let visible = visible_items(&items, &self.list, &SkimMatcherV2::default());
-        let row = self.list.table.selected()?;
-        visible.get(row).map(|i| i.name.clone())
+        self.list.highlighted()
     }
 
     pub fn store(&self) -> &Store<DynamicObject> {
         &self.store
     }
 
+    /// How many pods each node has; None when this is not the node list.
+    fn pod_counts(&self) -> Option<nodes::PodCounts> {
+        let (pods, watch) = self.pods.as_ref().zip(self.pods_watch.as_ref())?;
+        // no list, no numbers: zero would say that the nodes are empty
+        Some(nodes::PodCounts(
+            watch.listed().then(|| nodes::pod_counts(pods)),
+        ))
+    }
+
     /// One row per object; node rows carry their pod count.
     fn items(&self) -> Vec<Item> {
         let all = self.all();
-        let counts = self
-            .pods
-            .as_ref()
-            .map(nodes::pod_counts)
-            .or_else(|| nodes::is_nodes(&self.info).then(HashMap::new));
+        let counts = self.pod_counts();
         let keep = |o: &&Arc<DynamicObject>| self.filter.as_ref().is_none_or(|f| (f.keep)(o));
         let table = self.table();
         let select = crate::selector::is_selector(&self.list.query);
@@ -587,10 +589,7 @@ impl GenericView {
                         .usage
                         .as_ref()
                         .and_then(|u| u.lock().unwrap().usage.get(key).copied());
-                    let pods = self
-                        .pods
-                        .as_ref()
-                        .map_or(0, |p| nodes::pod_counts(p).get(key).copied().unwrap_or(0));
+                    let pods = self.pod_counts().and_then(|c| c.of(key));
                     let extra = self.events.as_mut().map(|events| ObjectExtra {
                         conditions: events::conditions(&o),
                         events,
@@ -609,6 +608,8 @@ impl GenericView {
         }
         let matcher = SkimMatcherV2::default();
         let visible = visible_items(&items, &self.list, &matcher);
+        self.list
+            .show(visible.iter().map(|i| i.name.clone()).collect());
         let snapshot = self.usage.as_ref().map(|u| u.lock().unwrap().clone());
         let table = self.table();
         let kind = match (snapshot.as_ref(), panes::kind_of(&self.info), &table) {
@@ -662,26 +663,6 @@ impl GenericView {
         });
     }
 
-    /// The key of the highlighted row, in the order the list shows.
-    fn selected(&self) -> Option<String> {
-        let items = self.items();
-        let matcher = SkimMatcherV2::default();
-        let visible = visible_items(&items, &self.list, &matcher);
-        self.list
-            .table
-            .selected()
-            .and_then(|i| visible.get(i))
-            .map(|n| n.name.clone())
-    }
-
-    /// Bulk targets: the marked rows on screen, else the highlighted one.
-    fn targets(&self, selected: Option<String>) -> Vec<String> {
-        let items = self.items();
-        let matcher = SkimMatcherV2::default();
-        let visible = visible_items(&items, &self.list, &matcher);
-        self.list.targets(selected, &visible)
-    }
-
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if let Some(y) = &mut self.yaml {
@@ -701,6 +682,10 @@ impl GenericView {
                 }
                 None => {}
             }
+            return None;
+        }
+        // Ctrl+u must not be taken for u, which uncordons
+        if ctrl && !self.typing && matches!(key.code, KeyCode::Char(c) if !"danf".contains(c)) {
             return None;
         }
         let node = nodes::is_nodes(&self.info);
@@ -776,10 +761,11 @@ impl GenericView {
             }
             return None;
         }
-        let selected = self.selected();
+        // what was on screen when the key was pressed, not what the store holds by now
+        let selected = self.list.highlighted();
         match key.code {
             KeyCode::Char('d') if ctrl => {
-                let keys = self.targets(selected);
+                let keys = self.list.targets(selected);
                 return (!keys.is_empty()).then_some(Action::Delete(keys));
             }
             KeyCode::Char(' ') => {
@@ -789,13 +775,7 @@ impl GenericView {
                 }
             }
             KeyCode::Char('a') if ctrl => {
-                let items = self.items();
-                let matcher = SkimMatcherV2::default();
-                let keys: Vec<String> = visible_items(&items, &self.list, &matcher)
-                    .iter()
-                    .map(|i| i.name.clone())
-                    .collect();
-                self.list.marked.extend(keys);
+                self.list.marked.extend(self.list.shown.iter().cloned());
             }
             KeyCode::Esc if !self.list.marked.is_empty() => self.list.marked.clear(),
             KeyCode::Char('f') if ctrl && self.is_service() => {
@@ -839,11 +819,11 @@ impl GenericView {
                 return selected.and_then(|k| self.hop(&k, true));
             }
             KeyCode::Char('c') if node => {
-                let keys = self.targets(selected);
+                let keys = self.list.targets(selected);
                 return (!keys.is_empty()).then_some(Action::Cordon(keys));
             }
             KeyCode::Char('u') if node => {
-                let keys = self.targets(selected);
+                let keys = self.list.targets(selected);
                 return (!keys.is_empty()).then_some(Action::Uncordon(keys));
             }
             KeyCode::Char('C') if node => return selected.map(Action::Drain),
@@ -924,7 +904,7 @@ impl GenericView {
         match action? {
             Action::Pods { scope, filter } => Some(Action::Logs {
                 scope,
-                labels: filter.labels?,
+                labels: filter.labels.unwrap_or_default(), // none: every pod of the namespace
                 title: filter.crumbs.join("/"),
             }),
             _ => None,

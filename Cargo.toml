@@ -27,6 +27,7 @@ tokio = { version = "1.54.1", features = [
   "io-util",
   "signal",
 ] }
+unicode-width = "0.2"
 
 [profile.release]
 lto = "thin"
@@ -39,4 +40,5 @@ debug = "line-tables-only"
 
 [dev-dependencies]
 http = "1"
+tokio = { version = "1.54.1", features = ["test-util"] }
 tower-test = "0.4.0"

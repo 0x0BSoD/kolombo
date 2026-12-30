@@ -10,7 +10,6 @@ use k8s_openapi::{
         batch::v1::Job,
         core::v1::Pod,
     },
-    serde::Deserialize,
     serde_json::Value,
 };
 use kube::{
@@ -94,8 +93,8 @@ where
         + std::fmt::Debug,
     K: kube::Resource<Scope = kube::core::NamespaceResourceScope>,
 {
-    Api::<K>::namespaced(client.clone(), ns)
-        .list(&ListParams::default())
+    let api = Api::<K>::namespaced(client.clone(), ns);
+    crate::answered(api.list(&ListParams::default()))
         .await
         .map(|l| l.items)
         .unwrap_or_else(|_| {
@@ -259,14 +258,20 @@ pub(crate) fn index(w: &World) -> Index {
 
 /// Attach what each node owns, all the way down.
 pub(crate) fn grow(n: &mut Node, idx: &Index) {
-    let mut kids = idx
-        .owned
-        .get(&(n.ns.clone(), n.kind.clone(), n.name.clone()))
-        .cloned()
-        .unwrap_or_default();
+    grow_below(n, idx, &mut Vec::new());
+}
+
+/// `path` holds the owners above `n`. Owner references can form a loop, and two API groups can use
+/// the same kind and name, so an object that is already on the path is not attached again.
+fn grow_below(n: &mut Node, idx: &Index, path: &mut Vec<Owner>) {
+    let id = |n: &Node| (n.ns.clone(), n.kind.clone(), n.name.clone());
+    path.push(id(n));
+    let mut kids = idx.owned.get(&id(n)).cloned().unwrap_or_default();
+    kids.retain(|k| !path.contains(&id(k)));
     for k in &mut kids {
-        grow(k, idx);
+        grow_below(k, idx, path);
     }
+    path.pop();
     // old ReplicaSets scaled to zero are rollout history, not state
     kids.retain(|k| !(k.kind == "ReplicaSet" && k.children.is_empty() && k.note == "0/0"));
     kids.sort_by(|a, b| a.name.cmp(&b.name));
@@ -361,7 +366,19 @@ fn sync_color(sync: &str) -> Color {
     }
 }
 
+/// Whether the Application deploys to the cluster it lives in, the only one we can look into.
+fn deploys_here(app: &DynamicObject) -> bool {
+    let dest = &app.data["spec"]["destination"];
+    let server = dest["server"].as_str().unwrap_or_default();
+    server.trim_end_matches('/') == "https://kubernetes.default.svc" || dest["name"] == "in-cluster"
+}
+
+/// The namespaces to look into; none for an app of another cluster, where the same names would
+/// find unrelated objects of this one.
 pub fn argo_namespaces(app: &DynamicObject) -> BTreeSet<String> {
+    if !deploys_here(app) {
+        return BTreeSet::new();
+    }
     let mut set: BTreeSet<String> = app.data["status"]["resources"]
         .as_array()
         .into_iter()
@@ -384,6 +401,7 @@ pub fn argo_tree(app: &DynamicObject, w: &World) -> Tree {
     let dest = &spec["destination"];
     let default_ns = text(&dest["namespace"]);
     let idx = index(w);
+    let here = deploys_here(app);
     let mut kids: Vec<Node> = st["resources"]
         .as_array()
         .into_iter()
@@ -402,6 +420,10 @@ pub fn argo_tree(app: &DynamicObject, w: &World) -> Tree {
                 sync.clone(),
             );
             n.note_color = sync_color(&sync);
+            // Argo CD 3 does not write the health of each resource here by default
+            if n.status.is_empty() && here {
+                n.status = live(w, &n.kind, &ns, &n.name).unwrap_or_default().0;
+            }
             grow(&mut n, &idx);
             n
         })
@@ -418,37 +440,58 @@ pub fn argo_tree(app: &DynamicObject, w: &World) -> Tree {
     root.note_color = sync_color(&sync);
     root.children = kids;
     let rev = text(&st["sync"]["revision"]);
-    Tree {
-        header: vec![
-            ("Project".into(), text(&spec["project"])),
-            (
-                "Destination".into(),
-                format!(
-                    "{} / {default_ns}",
-                    if dest["name"].is_string() {
-                        text(&dest["name"])
-                    } else {
-                        text(&dest["server"])
-                    }
-                ),
-            ),
-            (
-                "Revision".into(),
-                if rev.len() >= 40 {
-                    rev[..7].to_string()
+    let mut header = vec![
+        ("Project".into(), text(&spec["project"])),
+        (
+            "Destination".into(),
+            format!(
+                "{} / {default_ns}",
+                if dest["name"].is_string() {
+                    text(&dest["name"])
                 } else {
-                    rev
-                },
+                    text(&dest["server"])
+                }
             ),
-        ],
-        root,
+        ),
+        (
+            "Revision".into(),
+            if rev.len() >= 40 {
+                rev[..7].to_string()
+            } else {
+                rev
+            },
+        ),
+    ];
+    if !deploys_here(app) {
+        let why = "ReplicaSets and pods: they are in another cluster";
+        header.push(("Not shown".into(), why.into()));
     }
+    Tree { header, root }
+}
+
+/// Each document of a manifest, None for one that is not valid YAML. They are parsed one by one:
+/// serde_yaml's own iterator returns the same syntax error forever.
+fn documents(manifest: &str) -> Vec<Option<Value>> {
+    let mut parts = vec![String::new()];
+    for line in manifest.lines() {
+        // at the start of a line this is always a separator: block text is indented
+        let rest = line.strip_prefix("---");
+        if rest.is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t'])) {
+            parts.push(String::new());
+        }
+        let part = parts.last_mut().expect("starts with one part");
+        part.push_str(line);
+        part.push('\n');
+    }
+    let parse = |part: &String| serde_yaml_ng::from_str(part).ok();
+    parts.iter().map(parse).collect()
 }
 
 /// (kind, name, namespace) of every object in a rendered Helm manifest.
 pub fn manifest_refs(manifest: &str, release_ns: &str) -> Vec<(String, String, String)> {
-    serde_yaml_ng::Deserializer::from_str(manifest)
-        .filter_map(|doc| Value::deserialize(doc).ok())
+    documents(manifest)
+        .into_iter()
+        .flatten()
         .filter(|v| v["kind"].is_string() && v["metadata"]["name"].is_string())
         .map(|v| {
             (
@@ -501,14 +544,17 @@ pub fn helm_tree(src: &Source, w: &World) -> Tree {
         s => s.into(),
     };
     root.children = kids;
-    Tree {
-        header: vec![
-            ("Chart".into(), chart.clone()),
-            ("Status".into(), status.clone()),
-            ("Namespace".into(), ns.clone()),
-        ],
-        root,
+    let mut header = vec![
+        ("Chart".into(), chart.clone()),
+        ("Status".into(), status.clone()),
+        ("Namespace".into(), ns.clone()),
+    ];
+    let unreadable = documents(manifest).iter().filter(|d| d.is_none()).count();
+    if unreadable > 0 {
+        let what = format!("{unreadable} part(s) of the manifest: not valid YAML");
+        header.push(("Not shown".into(), what));
     }
+    Tree { header, root }
 }
 
 async fn build(client: &Client, src: &Source) -> Result<Tree, String> {
@@ -988,5 +1034,75 @@ mod tests {
         world.unlisted.insert("Deployment".into());
         assert_eq!(state(&world, "a"), "Healthy");
         assert_eq!(state(&world, "b"), "Unknown");
+    }
+
+    #[test]
+    fn a_broken_document_does_not_hide_or_hang_the_rest() {
+        let source = |manifest: &str| Source::Helm {
+            ns: "web".into(),
+            name: "r".into(),
+            chart: "c-1".into(),
+            status: "deployed".into(),
+            revision: 1,
+            manifest: manifest.into(),
+        };
+        let good =
+            |name: &str| format!("---\n# Source: x\nkind: Service\nmetadata: {{name: {name}}}\n");
+        let broken = format!("{}---\na: [1\n{}", good("a"), good("b"));
+        let tree = helm_tree(&source(&broken), &World::default());
+        let names: Vec<_> = tree.root.children.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(
+            tree.header
+                .iter()
+                .any(|(k, v)| k == "Not shown" && v.starts_with("1 "))
+        );
+        let fine = helm_tree(&source(&good("a")), &World::default());
+        assert!(fine.header.iter().all(|(k, _)| k != "Not shown"));
+    }
+
+    #[test]
+    fn owners_in_a_loop_end_the_branch() {
+        let job = |name: &str, owner: &str| {
+            obj::<Job>(&format!(
+                r#"{{"metadata": {{"name": "{name}", "namespace": "web", {}}}}}"#,
+                owned_by("Job", owner)
+            ))
+        };
+        let world = World {
+            jobs: vec![job("a", "b"), job("b", "a"), job("self", "self")],
+            ..Default::default()
+        };
+        let idx = index(&world);
+        let mut a = node("Job", "a", "web", "", String::new());
+        grow(&mut a, &idx);
+        assert_eq!(a.children.len(), 1);
+        assert!(a.children[0].name == "b" && a.children[0].children.is_empty());
+        let mut own = node("Job", "self", "web", "", String::new());
+        grow(&mut own, &idx);
+        assert!(own.children.is_empty());
+    }
+
+    #[test]
+    fn an_app_of_another_cluster_is_not_filled_in_from_this_one() {
+        let app = |destination: &str| -> DynamicObject {
+            obj(&format!(
+                r#"{{"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {{"name": "web"}}, "spec": {{"destination": {destination}}}, "status": {{"resources": [{{"kind": "Deployment", "name": "web", "namespace": "web"}}]}}}}"#
+            ))
+        };
+        let remote = app(r#"{"server": "https://10.0.0.1:6443", "namespace": "web"}"#);
+        assert!(argo_namespaces(&remote).is_empty());
+        let tree = argo_tree(&remote, &World::default());
+        assert_eq!(tree.root.children.len(), 1, "its own resources stay");
+        assert!(tree.header.iter().any(|(k, _)| k == "Not shown"));
+        let here = app(r#"{"name": "in-cluster", "namespace": "web"}"#);
+        assert_eq!(argo_namespaces(&here).len(), 1);
+        let tree = argo_tree(&here, &world());
+        assert!(tree.header.iter().all(|(k, _)| k != "Not shown"));
+        assert_eq!(tree.root.children[0].children.len(), 1);
+        assert!(
+            !tree.root.children[0].status.is_empty(),
+            "Argo CD 3: no health in the app"
+        );
     }
 }

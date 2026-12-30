@@ -21,6 +21,7 @@ pub enum Level {
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(default)]
 pub struct Sort {
     pub column: Column,
     pub ascending: bool,
@@ -219,5 +220,18 @@ mod tests {
         assert_eq!(fallback, State::default());
         assert!(warning.contains("ignored"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn half_a_sort_order_does_not_lose_the_file() {
+        let state: State =
+            serde_yaml_ng::from_str("{open: resource, sort: {resource: {ascending: false}}}")
+                .unwrap();
+        assert_eq!(state.open, Level::Resource);
+        let expected = Sort {
+            ascending: false,
+            ..Sort::default()
+        };
+        assert_eq!(state.sort.resource, expected);
     }
 }

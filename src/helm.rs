@@ -35,6 +35,9 @@ pub struct Release {
     pub values: Value, // what the user supplied (helm -f / --set)
 }
 
+/// A Secret holds 1 MiB at most, but a gzip that size can unpack to a thousand times more.
+const MAX_RELEASE: u64 = 64 << 20;
+
 /// Payload of a release Secret to JSON: undo the Secret's own base64 (already done by the API types),
 /// Helm's base64, then gzip.
 pub fn decode(raw: &[u8]) -> Result<Value, String> {
@@ -42,8 +45,12 @@ pub fn decode(raw: &[u8]) -> Result<Value, String> {
     let json = if packed.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
         GzDecoder::new(packed.as_slice())
+            .take(MAX_RELEASE + 1)
             .read_to_end(&mut out)
             .map_err(|e| format!("gzip: {e}"))?;
+        if out.len() as u64 > MAX_RELEASE {
+            return Err("larger than 64 MiB unpacked".into());
+        }
         out
     } else {
         packed
@@ -55,15 +62,29 @@ fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
-fn release_from(secret: &Secret) -> Option<Release> {
-    let raw = &secret.data.as_ref()?.get("release")?.0;
-    let r = decode(raw).ok()?;
+/// A release that cannot be read still exists: show what the labels of its Secret say.
+fn release_from(secret: &Secret) -> Release {
+    let raw = secret.data.as_ref().and_then(|d| d.get("release"));
+    let r = match raw.map_or(Err("no release data".into()), |raw| decode(&raw.0)) {
+        Ok(r) => r,
+        Err(why) => {
+            return Release {
+                name: secret.labels().get("name").cloned().unwrap_or_default(),
+                ns: secret.namespace().unwrap_or_default(),
+                revision: revision_label(secret),
+                status: "unreadable".into(),
+                chart: crate::sanitize::clean(&why),
+                updated: crate::created_secs(&secret.metadata),
+                ..Default::default()
+            };
+        }
+    };
     let meta = &r["chart"]["metadata"];
     let updated = r["info"]["last_deployed"]
         .as_str()
         .and_then(|t| t.parse::<jiff::Timestamp>().ok())
         .map(|t| t.as_second());
-    Some(Release {
+    Release {
         name: text(&r["name"]),
         ns: secret.namespace().unwrap_or_default(),
         revision: r["version"].as_u64().unwrap_or(0) as u32,
@@ -73,7 +94,7 @@ fn release_from(secret: &Secret) -> Option<Release> {
         updated: updated.unwrap_or_else(|| crate::created_secs(&secret.metadata)),
         manifest: text(&r["manifest"]),
         values: r["config"].clone(),
-    })
+    }
 }
 
 fn revision_label(s: &Secret) -> u32 {
@@ -91,7 +112,7 @@ fn revisions(secrets: &[Secret], namespace: &str, name: &str) -> Vec<Release> {
             s.namespace().as_deref() == Some(namespace)
                 && s.labels().get("name").is_some_and(|n| n == name)
         })
-        .filter_map(release_from)
+        .map(release_from)
         .collect();
     out.sort_by_key(|r| std::cmp::Reverse(r.revision));
     out
@@ -175,23 +196,56 @@ pub fn latest(secrets: &[Secret]) -> Vec<Release> {
             newest.insert(key, s);
         }
     }
-    let mut out: Vec<Release> = newest.values().filter_map(|s| release_from(s)).collect();
+    let mut out: Vec<Release> = newest.values().map(|s| release_from(s)).collect();
     out.sort_by(|a, b| (&a.ns, &a.name).cmp(&(&b.ns, &b.name)));
     out
+}
+
+/// Every Secret of `api` that holds a release, or None when nothing changed since `seen`: the
+/// payloads can be many megabytes, so a poll that finds nothing new reads the metadata only.
+async fn changed(
+    api: &Api<Secret>,
+    seen: &mut Vec<(String, String, String)>,
+) -> Result<Option<Vec<Secret>>, kube::Error> {
+    let params = ListParams::default().labels("owner=helm");
+    let metadata = crate::list_all(&params, |p| {
+        let api = api.clone();
+        async move { api.list_metadata(&p).await }
+    });
+    let mut now: Vec<_> = metadata
+        .await?
+        .into_iter()
+        .map(|s| {
+            let version = s.resource_version().unwrap_or_default();
+            (s.namespace().unwrap_or_default(), s.name_any(), version)
+        })
+        .collect();
+    now.sort();
+    if now == *seen {
+        return Ok(None);
+    }
+    let params = params.limit(50); // up to 1 MiB each
+    let secrets = crate::list_all(&params, |p| {
+        let api = api.clone();
+        async move { api.list(&p).await }
+    });
+    let secrets = secrets.await?;
+    *seen = now;
+    Ok(Some(secrets))
 }
 
 #[derive(Default)]
 struct Snapshot {
     ready: bool,
     error: Option<String>,
-    releases: Vec<Release>,
-    secrets: Arc<Vec<Secret>>, // every revision, decoded only when a history is opened
+    releases: Arc<Vec<Release>>, // a frame clones the pointer, not the manifests
+    secrets: Arc<Vec<Secret>>,   // every revision, decoded only when a history is opened
 }
 
 fn status_color(s: &str) -> Color {
     match s {
         "deployed" => Color::Green,
-        "failed" => Color::Red,
+        "failed" | "unreadable" => Color::Red,
         "superseded" | "uninstalled" => crate::theme::DIM,
         _ => Color::Yellow, // pending-install, pending-upgrade, uninstalling...
     }
@@ -230,38 +284,43 @@ impl HelmView {
         let (out, client, namespace) = (snap.clone(), client.clone(), namespace.map(String::from));
         let task = rt.spawn(async move {
             let all: Api<Secret> = Api::all(client.clone());
-            let params = ListParams::default().labels("owner=helm");
+            let mut seen = Vec::new();
             loop {
-                let mut found = all.list(&params).await;
+                let mut found = changed(&all, &mut seen).await;
                 // Not allowed to list Secrets cluster-wide: fall back to the namespace the user is in.
                 if let (Err(kube::Error::Api(status)), Some(ns)) = (&found, &namespace)
                     && status.code == 403
                 {
-                    found = Api::<Secret>::namespaced(client.clone(), ns)
-                        .list(&params)
-                        .await;
+                    let one = Api::<Secret>::namespaced(client.clone(), ns);
+                    found = changed(&one, &mut seen).await;
                 }
-                *out.lock().unwrap() = match found {
+                match found {
                     // decoding gunzips every newest revision: keep it off the UI thread
-                    Ok(list) => {
-                        let secrets = Arc::new(list.items);
+                    Ok(Some(secrets)) => {
+                        let secrets = Arc::new(secrets);
                         let decode = secrets.clone();
-                        Snapshot {
+                        let releases = tokio::task::spawn_blocking(move || latest(&decode))
+                            .await
+                            .unwrap_or_default();
+                        *out.lock().unwrap() = Snapshot {
                             ready: true,
                             error: None,
-                            releases: tokio::task::spawn_blocking(move || latest(&decode))
-                                .await
-                                .unwrap_or_default(),
+                            releases: Arc::new(releases),
                             secrets,
-                        }
+                        };
                     }
-                    Err(e) => Snapshot {
-                        ready: true,
-                        error: Some(list_error(&e, namespace.as_deref())),
-                        releases: vec![],
-                        secrets: Arc::default(),
-                    },
-                };
+                    Ok(None) => {
+                        let mut snap = out.lock().unwrap();
+                        snap.ready = true;
+                        snap.error = None;
+                    }
+                    // what was found before stays, and the highlight with it
+                    Err(e) => {
+                        let mut snap = out.lock().unwrap();
+                        snap.ready = true;
+                        snap.error = Some(list_error(&e, namespace.as_deref()));
+                    }
+                }
                 tokio::time::sleep(Duration::from_secs(crate::POLL_SECS)).await;
             }
         });
@@ -451,7 +510,11 @@ impl HelmView {
         .style(dim);
         let mut title = format!(" Helm releases ({}) ", releases.len());
         if let Some(e) = &error {
-            title = format!(" Helm releases · cannot list secrets: {e} ");
+            let old = match releases.len() {
+                0 => String::new(),
+                n => format!(" ({n}, not up to date)"),
+            };
+            title = format!(" Helm releases{old} · cannot list secrets: {e} ");
         }
         let mut block = Block::bordered().border_style(dim).title(title);
         if !status.is_empty() {
@@ -545,7 +608,7 @@ mod tests {
             snap: Arc::new(Mutex::new(Snapshot {
                 ready: true,
                 error: None,
-                releases: latest(&secrets),
+                releases: Arc::new(latest(&secrets)),
                 secrets: Arc::new(secrets),
             })),
             task: rt.spawn(async {}),
@@ -570,5 +633,50 @@ mod tests {
             rollback_args(Some("prod"), "shop", "-x", 1).join(" "),
             "rollback --namespace shop --kube-context prod -- -x 1"
         );
+    }
+
+    #[test]
+    fn a_release_that_cannot_be_read_is_still_listed() {
+        let mut broken = secret("shop", "shop", 4, "deployed", "1.0.0");
+        broken.data.as_mut().unwrap().get_mut("release").unwrap().0 = b"!!".to_vec();
+        let secrets = [secret("shop", "shop", 3, "superseded", "1.0.0"), broken];
+        let shop = latest(&secrets).remove(0);
+        assert_eq!(
+            (shop.name.as_str(), shop.revision, shop.status.as_str()),
+            ("shop", 4, "unreadable")
+        );
+        assert!(shop.chart.contains("base64"), "{}", shop.chart);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payloads_are_read_again_only_after_a_change_and_survive_a_failed_poll() {
+        let state = Arc::new(Mutex::new((1, 0))); // (revisions there are, full lists asked for); 0 = the server is down
+        let server = state.clone();
+        let client = crate::fake::recording(move |_, uri, _| {
+            let mut state = server.lock().unwrap();
+            if state.0 == 0 {
+                return Some(crate::fake::status(500, "down"));
+            }
+            state.1 += usize::from(uri.contains("limit=50&") || uri.ends_with("limit=50"));
+            let all: Vec<String> = (1..=state.0)
+                .map(|v| secret("shop", "shop", v, "deployed", "1.0.0"))
+                .map(|s| k8s_openapi::serde_json::to_string(&s).unwrap())
+                .collect();
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            Some(crate::fake::list("Secret", &all))
+        });
+        let view = HelmView::open(&tokio::runtime::Handle::current(), &client, None);
+        let poll = async || {
+            tokio::time::sleep(Duration::from_secs(crate::POLL_SECS * 3)).await;
+            let s = view.snap.lock().unwrap();
+            (s.releases.first().map(|r| r.revision), s.error.is_some())
+        };
+        assert_eq!(poll().await, (Some(1), false));
+        assert_eq!(state.lock().unwrap().1, 1);
+        state.lock().unwrap().0 = 2;
+        assert_eq!(poll().await, (Some(2), false));
+        assert_eq!(state.lock().unwrap().1, 2);
+        state.lock().unwrap().0 = 0;
+        assert_eq!(poll().await, (Some(2), true));
     }
 }

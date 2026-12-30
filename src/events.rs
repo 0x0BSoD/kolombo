@@ -62,18 +62,25 @@ impl EventWatch {
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect) {
         let rows = self.rows();
-        let block = Block::bordered()
-            .border_style(Style::new().fg(crate::theme::DIM))
-            .title(format!(" Events ({}) ", rows.len()));
-        let note = match self.watch.error() {
-            Some(e) => Some(format!(
-                "cannot list events: {}",
-                sanitize::clean(&tidy_error(&e))
-            )),
+        let error = self.watch.error().map(|e| {
+            let error = sanitize::clean(&tidy_error(&e));
+            format!("cannot list events: {error}")
+        });
+        let mut title = format!(" Events ({}) ", rows.len());
+        // events that are known stay on screen
+        let note = match error {
+            Some(e) if rows.is_empty() => Some(e),
+            Some(e) => {
+                title = format!(" Events ({}) - {e} ", rows.len());
+                None
+            }
             None if rows.is_empty() && !self.watch.listed() => Some("loading...".into()),
             None if rows.is_empty() => Some("<none>".into()),
             None => None,
         };
+        let block = Block::bordered()
+            .border_style(Style::new().fg(crate::theme::DIM))
+            .title(title);
         if let Some(note) = note {
             let note = Paragraph::new(note).wrap(Wrap { trim: true }).block(block);
             frame.render_widget(note, area);

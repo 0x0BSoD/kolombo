@@ -78,6 +78,47 @@ fn count(v: &Value, keys: &[&str]) -> u64 {
     keys.iter().find_map(|k| v[*k].as_u64()).unwrap_or(0)
 }
 
+/// A field that moved between API versions: the first place that has it.
+fn first<'a>(places: &[&'a Value]) -> &'a Value {
+    let found = places.iter().find(|v| !v.is_null());
+    found.copied().unwrap_or(&Value::Null)
+}
+
+/// (namespace, name) of the ClusterClass a Cluster is built from.
+fn class_of(cluster: &DynamicObject) -> (Option<String>, String) {
+    let topology = &cluster.data["spec"]["topology"];
+    let by_ref = &topology["classRef"]; // v1beta2
+    let ns = text(first(&[&topology["classNamespace"], &by_ref["namespace"]]));
+    let ns = if ns.is_empty() {
+        cluster.namespace()
+    } else {
+        Some(ns)
+    };
+    (ns, text(first(&[&topology["class"], &by_ref["name"]])))
+}
+
+/// v1beta2 has no such count, only its parts.
+fn unavailable(o: &DynamicObject) -> u64 {
+    let st = &o.data["status"];
+    match st["unavailableReplicas"].as_u64() {
+        Some(n) => n,
+        None if st["upToDateReplicas"].is_number() => {
+            desired(o).saturating_sub(count(st, &["availableReplicas"]))
+        }
+        None => 0, // v1beta1 leaves out a zero
+    }
+}
+
+fn max_unhealthy(o: &DynamicObject) -> String {
+    let spec = &o.data["spec"];
+    let trigger = &spec["remediation"]["triggerIf"]; // v1beta2
+    text(first(&[
+        &spec["maxUnhealthy"],
+        &trigger["unhealthyInRange"],
+        &trigger["unhealthyLessThanOrEqualTo"],
+    ]))
+}
+
 fn desired(o: &DynamicObject) -> u64 {
     o.data["spec"]["replicas"]
         .as_u64()
@@ -260,7 +301,7 @@ pub fn cells(w: Pane, o: &DynamicObject) -> Vec<(String, Color)> {
             plain(or_dash(version(o))),
         ],
         Pane::MachineDeployment => {
-            let unavailable = count(st, &["unavailableReplicas"]);
+            let unavailable = unavailable(o);
             vec![
                 cluster(),
                 ratio_cell(ready_replicas(o), desired(o)),
@@ -296,7 +337,7 @@ pub fn cells(w: Pane, o: &DynamicObject) -> Vec<(String, Color)> {
                         Color::Reset
                     },
                 ),
-                plain(or_dash(text(&spec["maxUnhealthy"]))),
+                plain(or_dash(max_unhealthy(o))),
             ]
         }
         Pane::ClusterClass => vec![
@@ -310,12 +351,22 @@ pub fn cells(w: Pane, o: &DynamicObject) -> Vec<(String, Color)> {
             ratio_cell(ready_replicas(o), desired(o)),
             plain(count(st, &["updatedReplicas", "upToDateReplicas"]).to_string()),
             plain(or_dash(version(o))),
-            yes_no(&st["initialized"]),
-            yes_no(&st["ready"]),
+            yes_no(first(&[
+                &st["initialized"],
+                &st["initialization"]["controlPlaneInitialized"],
+            ])),
+            if st["ready"].is_null() {
+                yes_no(&cond_state(o, "Available").into()) // v1beta2
+            } else {
+                yes_no(&st["ready"])
+            },
         ],
         Pane::KubeadmConfig => vec![
             cluster(),
-            yes_no(&st["ready"]),
+            yes_no(first(&[
+                &st["ready"],
+                &st["initialization"]["dataSecretCreated"],
+            ])),
             plain(or_dash(text(&spec["format"]))),
         ],
         _ => vec![],
@@ -357,7 +408,7 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
                 obj_ref(&spec["infrastructureRef"]),
                 &mut rows,
             );
-            raw("Class", text(&spec["topology"]["class"]), &mut rows);
+            raw("Class", class_of(o).1, &mut rows);
             raw("Version", version(o), &mut rows);
             raw(
                 "Paused",
@@ -420,7 +471,7 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
                     num(&st["expectedMachines"])
                 )),
             ));
-            raw("Max unhealthy", text(&spec["maxUnhealthy"]), &mut rows);
+            raw("Max unhealthy", max_unhealthy(o), &mut rows);
             raw(
                 "Selector",
                 crate::panes::selector_string(&spec["selector"]),
@@ -462,7 +513,10 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
             raw("Version", version(o), &mut rows);
             raw(
                 "Infrastructure",
-                obj_ref(&spec["machineTemplate"]["infrastructureRef"]),
+                obj_ref(first(&[
+                    &spec["machineTemplate"]["infrastructureRef"],
+                    &spec["machineTemplate"]["spec"]["infrastructureRef"],
+                ])),
                 &mut rows,
             );
         }
@@ -545,7 +599,7 @@ pub fn enter(w: Pane, o: &DynamicObject) -> Option<Hop> {
             s.namespace() == ns && s.labels().get(DEPLOYMENT_LABEL) == Some(&name)
         })])),
         Pane::ClusterClass => Some(Hop::Open(vec![target(CORE, "clusters", move |c| {
-            c.namespace() == ns && text(&c.data["spec"]["topology"]["class"]) == name
+            class_of(c) == (ns.clone(), name.clone())
         })])),
         _ => None,
     }
@@ -822,5 +876,61 @@ mod tests {
         ] {
             assert!(!info_rows(w, &obj(r#"{"metadata": {"name": "x"}}"#)).is_empty());
         }
+    }
+
+    #[test]
+    fn v1beta2_fields_are_read_from_their_new_places() {
+        let shown = |w: Pane, yaml: &str| -> Vec<String> {
+            cells(w, &obj(yaml)).into_iter().map(|c| c.0).collect()
+        };
+        let md = shown(
+            Pane::MachineDeployment,
+            r#"{"metadata": {"name": "md"}, "spec": {"clusterName": "c", "replicas": 3}, "status": {"readyReplicas": 1, "availableReplicas": 1, "upToDateReplicas": 3}}"#,
+        );
+        assert_eq!(md[1..4], ["1/3", "3", "2"]);
+        let mhc = shown(
+            Pane::Mhc,
+            r#"{"metadata": {"name": "m"}, "spec": {"remediation": {"triggerIf": {"unhealthyLessThanOrEqualTo": "40%"}}}}"#,
+        );
+        assert_eq!(mhc[3], "40%");
+        let kcp = shown(
+            Pane::Kcp,
+            r#"{"metadata": {"name": "k"}, "status": {"initialization": {"controlPlaneInitialized": true}, "conditions": [{"type": "Available", "status": "False"}]}}"#,
+        );
+        assert_eq!(kcp[4..], ["true", "false"]);
+        let config = shown(
+            Pane::KubeadmConfig,
+            r#"{"metadata": {"name": "k"}, "status": {"initialization": {"dataSecretCreated": true}}}"#,
+        );
+        assert_eq!(config[1], "true");
+    }
+
+    #[test]
+    fn a_class_finds_its_clusters_in_every_version_and_namespace() {
+        let class = obj(r#"{"metadata": {"name": "std", "namespace": "classes"}}"#);
+        let Some(Hop::Open(targets)) = enter(Pane::ClusterClass, &class) else {
+            panic!("no hop");
+        };
+        let built = |ns: &str, topology: &str| {
+            let c = format!(
+                r#"{{"metadata": {{"name": "c", "namespace": "{ns}"}}, "spec": {{"topology": {topology}}}}}"#
+            );
+            (targets[0].keep)(&obj(&c))
+        };
+        assert!(built("classes", r#"{"class": "std"}"#));
+        assert!(built("classes", r#"{"classRef": {"name": "std"}}"#));
+        assert!(built(
+            "a",
+            r#"{"class": "std", "classNamespace": "classes"}"#
+        ));
+        assert!(built(
+            "a",
+            r#"{"classRef": {"name": "std", "namespace": "classes"}}"#
+        ));
+        assert!(
+            !built("a", r#"{"classRef": {"name": "std"}}"#),
+            "one of its own namespace"
+        );
+        assert!(!built("classes", r#"{"class": "other"}"#));
     }
 }

@@ -57,16 +57,19 @@ fn indent(line: &str) -> usize {
 fn block_end(lines: &[String], i: usize) -> usize {
     let ind = indent(&lines[i]);
     let is_key = lines[i].ends_with(':');
-    let mut j = i + 1;
-    while j < lines.len() {
-        let d = indent(&lines[j]);
-        if d > ind || (is_key && d == ind && lines[j].trim_start().starts_with("- ")) {
-            j += 1;
+    let mut end = i + 1;
+    for (j, line) in lines.iter().enumerate().skip(i + 1) {
+        if line.trim().is_empty() {
+            continue; // part of a text only if more of that text follows
+        }
+        let d = indent(line);
+        if d > ind || (is_key && d == ind && line.trim_start().starts_with("- ")) {
+            end = j + 1;
         } else {
             break;
         }
     }
-    j
+    end
 }
 
 fn to_lines(value: &Value, show_all: bool) -> Vec<String> {
@@ -398,5 +401,15 @@ mod tests {
         let hidden = to_lines(&v, false).join("\n");
         assert!(!hidden.contains("uid") && hidden.contains("name: x"));
         assert!(to_lines(&v, true).join("\n").contains("uid: u-1"));
+    }
+
+    #[test]
+    fn a_blank_line_does_not_end_a_text() {
+        let l: Vec<String> = "data:\n  run.sh: |\n    a\n\n    b\n\n  other: x\nkind: ConfigMap"
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(block_end(&l, 1), 5, "without the blank line after it");
+        assert_eq!(block_end(&l, 0), 7);
     }
 }
