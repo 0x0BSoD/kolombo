@@ -216,6 +216,26 @@ pub fn columns(w: Pane) -> Vec<(&'static str, Constraint)> {
     }
 }
 
+/// The one node a volume can be used on (local disks), for the NODE column. A claim's
+/// `selected-node` is not used: it is where the volume was first needed, not where it is now.
+pub fn pinned_node(w: Pane, o: &DynamicObject) -> Option<String> {
+    if w != Pane::Pv {
+        return None;
+    }
+    let terms = o.data["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"].as_array()?;
+    let [term] = terms.as_slice() else {
+        return None; // terms are alternatives: more than one node may do
+    };
+    let hostname = term["matchExpressions"]
+        .as_array()?
+        .iter()
+        .find(|e| e["key"] == "kubernetes.io/hostname" && e["operator"] == "In")?;
+    match hostname["values"].as_array()?.as_slice() {
+        [only] => Some(text(only)),
+        _ => None,
+    }
+}
+
 pub(crate) fn num(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0)
 }

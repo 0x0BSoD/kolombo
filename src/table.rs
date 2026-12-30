@@ -202,6 +202,7 @@ mod tests {
         let item = Item {
             name: "a-rather-long-object-name".into(),
             forwarded: false,
+            on_node: String::new(),
             status: String::new(),
             created: 0,
             labels: Vec::new(),

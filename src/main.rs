@@ -110,6 +110,7 @@ impl<K> Kind for K where
 struct Item {
     name: String,
     forwarded: bool, // has a live port forward: marked next to the name
+    on_node: String, // the node it runs on or is pinned to; empty when there is none
     status: String,
     created: i64,                         // unix seconds
     labels: Vec<(String, String)>,        // user labels only, sorted by key
@@ -145,6 +146,7 @@ fn ns_item(ns: &Namespace) -> Item {
     Item {
         name: ns.name_any(),
         forwarded: false,
+        on_node: String::new(),
         status: ns
             .status
             .as_ref()
@@ -360,6 +362,12 @@ fn pod_cols(pod: &Pod) -> PodCols {
     }
 }
 
+/// The node the pod was scheduled to; None while it is waiting for one.
+fn pod_node_name(pod: &Pod) -> Option<String> {
+    let node = pod.spec.as_ref()?.node_name.clone()?;
+    (!node.is_empty()).then_some(node)
+}
+
 /// `all` = the list spans namespaces, so the name alone is not unique: key and shown name are `ns/name`.
 fn pod_item(pod: &Pod, all: bool) -> Item {
     Item {
@@ -369,6 +377,7 @@ fn pod_item(pod: &Pod, all: bool) -> Item {
             pod.name_any()
         },
         forwarded: false,
+        on_node: pod_node_name(pod).unwrap_or_default(),
         status: pod_status(pod),
         created: created_secs(&pod.metadata),
         labels: Vec::new(), // the pod list shows image and resources instead
@@ -966,6 +975,7 @@ const POD_HINTS: Hints = &[
     ("/", "search"),
     ("Enter", "logs"),
     ("^f", "port forward"),
+    ("f", "node"),
     ("^n", "namespace"),
     (":", "resource"),
     ("d", "describe"),
@@ -990,6 +1000,7 @@ const DETAILS_HINTS: Hints = &[
 const POD_DETAILS_HINTS: Hints = &[
     ("!", "plugins"),
     ("^f", "port forward"),
+    ("f", "node"),
     ("j/k", "select"),
     ("Enter", "container"),
     ("l", "logs"),
@@ -3439,7 +3450,8 @@ fn column_contains(item: &Item, needle: &str) -> bool {
         .flat_map(|n| [&n.roles, &n.ip, &n.version, &n.os]);
     let image = item.pod.iter().map(|p| &p.image);
     let extra = item.extra.iter().flatten().map(|(text, _)| text);
-    std::iter::once(&item.status)
+    [&item.status, &item.on_node]
+        .into_iter()
         .chain(node)
         .chain(image)
         .chain(extra)
@@ -3487,6 +3499,29 @@ fn gauge(used: Option<u64>, alloc: Option<u64>, text: fn(Option<u64>) -> String)
         Style::new().fg(Color::Gray),
     ));
     line
+}
+
+/// Width of the NODE column, or None when no row has a node or the other columns need the room.
+fn node_column(
+    visible: &[&Item],
+    others: impl Iterator<Item = Constraint>,
+    room: u16,
+) -> Option<u16> {
+    const MAX: usize = 40;
+    const PER_FILL: u16 = 8; // what a column that takes the rest keeps, per share
+    let longest = visible.iter().map(|n| n.on_node.chars().count()).max()?;
+    if longest == 0 {
+        return None;
+    }
+    let width = longest.clamp("NODE".len(), MAX) as u16;
+    let taken: u16 = others
+        .map(|c| match c {
+            Constraint::Length(w) | Constraint::Min(w) => w + 1, // and the gap after it
+            Constraint::Fill(share) => share * PER_FILL + 1,
+            _ => 1,
+        })
+        .sum();
+    (taken + width + 2 <= room).then_some(width) // 2 = the border
 }
 
 fn render_list(
@@ -3603,21 +3638,31 @@ fn render_list(
     // A STATUS column that says nothing for any row (ConfigMaps, most CRDs...) is left out.
     let status_at = columns.iter().position(|c| c.0 == "STATUS");
     let hide_status = status_at.filter(|_| visible.iter().all(|n| n.status.is_empty()));
-    fn mk<'a>(mut cells: Vec<Cell<'a>>, hide: Option<usize>) -> Row<'a> {
+    // `node` goes before AGE, the last column of every list that has nodes
+    fn mk<'a>(mut cells: Vec<Cell<'a>>, hide: Option<usize>, node: Option<Cell<'a>>) -> Row<'a> {
         if let Some(i) = hide {
             cells.remove(i);
         }
+        if let Some(node) = node {
+            cells.insert(cells.len() - 1, node);
+        }
         Row::new(cells)
     }
-    let columns: Vec<_> = columns
+    let mut columns: Vec<_> = columns
         .into_iter()
         .enumerate()
         .filter(|(i, _)| Some(*i) != hide_status)
         .map(|(_, c)| c)
         .collect();
+    let node_width = node_column(visible, columns.iter().map(|c| c.2), area.width);
+    if let Some(width) = node_width {
+        let node = ("NODE", None, Constraint::Length(width));
+        columns.insert(columns.len() - 1, node);
+    }
     let rows = visible.iter().map(|n| {
         let age_text = format_age(now - n.created);
         let age = Cell::from(age_text.clone()).style(Style::new().fg(theme::age(&age_text)));
+        let node = node_width.map(|_| Cell::from(n.on_node.clone()));
         if let (Some(extra), true) = (&n.extra, workload) {
             let mut cells = vec![name_cell(n), status_cell(n)];
             let titles = columns.iter().filter(|c| c.1.is_none()).map(|c| c.0);
@@ -3630,7 +3675,7 @@ fn render_list(
                 Cell::from(t.clone()).style(Style::new().fg(c))
             }));
             cells.push(age);
-            return mk(cells, hide_status);
+            return mk(cells, hide_status, node);
         }
         match (&n.pod, &n.node, metrics) {
             (_, Some(nc), Some(m)) => {
@@ -3649,6 +3694,7 @@ fn render_list(
                         age,
                     ],
                     hide_status,
+                    node,
                 )
             }
             (Some(p), _, Some(m)) => {
@@ -3682,11 +3728,13 @@ fn render_list(
                         age,
                     ],
                     hide_status,
+                    node,
                 )
             }
             _ => mk(
                 vec![name_cell(n), status_cell(n), age, labels_cell(n)],
                 hide_status,
+                node,
             ),
         }
     });
@@ -4255,9 +4303,38 @@ impl<'a> App<'a> {
                     .into();
             return;
         };
-        let (ns, sort) = (problem.namespace, self.state.sort.resource);
+        self.open_only(info, problem.namespace, problem.name, crumbs);
+    }
+
+    /// `f` on a pod: the node list with only the pod's node in it.
+    fn open_node_of(&mut self, key: &str) {
+        let listing = views::listing(&self.stack);
+        let Some(pod) = listing.pods.as_ref().and_then(|p| find_in(&p.store, key)) else {
+            return;
+        };
+        let Some(node) = pod_node_name(&pod) else {
+            self.message = format!("{key} is not scheduled to a node yet");
+            return;
+        };
+        let mut crumbs = views::list_crumbs(listing);
+        crumbs.remove(0); // "Namespaces": every path starts with it
+        crumbs.push(key.to_string());
+        if let Some(info) = resources::find(&resources::builtin(), "", "nodes") {
+            self.open_only(info, None, node, crumbs);
+        }
+    }
+
+    /// The list of one type with a single object in it, on top of the open view.
+    fn open_only(
+        &mut self,
+        info: resources::ResourceInfo,
+        ns: Option<String>,
+        name: String,
+        crumbs: Vec<String>,
+    ) {
+        let (client, rt, tx) = (self.client, self.rt, self.tx);
+        let sort = self.state.sort.resource;
         let mut view = open_generic(client, rt, tx, self.activity, info, ns, sort);
-        let name = problem.name;
         view.filter = Some(generic_view::Filter {
             crumbs,
             keep: Arc::new(move |o| o.name_any() == name),
@@ -5800,6 +5877,7 @@ impl<'a> App<'a> {
         let mut enter_pods: Option<String> = None;
         let mut go_back = false;
         let mut forward_target: Option<String> = None;
+        let mut node_target: Option<String> = None; // the pod whose node to show
         let mut shell_target: Option<(String, Option<String>)> = None; // (pod, this container)
         let mut quit = false;
         let mut debug_target: Option<(String, Option<String>)> = None; // (pod, this container)
@@ -5896,6 +5974,7 @@ impl<'a> App<'a> {
                     logs_target = level.viewing.clone().map(|p| (p, None))
                 }
                 KeyCode::Char('f') if ctrl && in_pods => forward_target = level.viewing.clone(),
+                KeyCode::Char('f') if in_pods && !ctrl => node_target = level.viewing.clone(),
                 KeyCode::Char('D') if in_pods => {
                     debug_target = level.viewing.clone().map(|p| (p, None));
                 }
@@ -5952,6 +6031,7 @@ impl<'a> App<'a> {
                     });
                 }
                 KeyCode::Char('f') if ctrl && in_pods => forward_target = selected.clone(),
+                KeyCode::Char('f') if in_pods && !ctrl => node_target = selected.clone(),
                 KeyCode::Char('D') if in_pods => {
                     debug_target = selected.clone().map(|p| (p, None));
                 }
@@ -6046,6 +6126,9 @@ impl<'a> App<'a> {
             };
             let dialog = port_forward::Dialog::new(target, port_forward::pod_port(&o));
             self.modal = Some(Modal::PortForward(dialog));
+        }
+        if let Some(key) = node_target {
+            self.open_node_of(&key);
         }
         if let Some((name, only)) = logs_target {
             let logs = open_logs(views::pods(&self.stack), rt, name, only);
@@ -6404,11 +6487,46 @@ mod tests {
     }
 
     #[test]
+    fn pods_show_their_node_only_when_there_is_room() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let pod = |node: Option<&str>| {
+            let mut p = Pod::default();
+            p.metadata.name = Some("web".into());
+            p.spec.get_or_insert_default().node_name = node.map(String::from);
+            pod_item(&p, false)
+        };
+        let header_and_row = |item: &Item, width: u16| {
+            let m = MetricsState::default();
+            let mut term = Terminal::new(TestBackend::new(width, 6)).unwrap();
+            let mut list = ListView::sorted(state::Sort::default());
+            term.draw(|f| render_list(f, f.area(), ListKind::Pods(&m), &[item], 1, &mut list, ""))
+                .unwrap();
+            let buffer = term.backend().buffer();
+            let line = |y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            };
+            (line(1), line(2))
+        };
+        let column = |line: &str, what: &str| line.find(what).map(|i| line[..i].chars().count());
+
+        let placed = pod(Some("worker-1"));
+        let (header, row) = header_and_row(&placed, 200);
+        assert!(column(&header, "NODE").is_some(), "{header}");
+        assert_eq!(column(&header, "NODE"), column(&row, "worker-1"), "{row}");
+        assert!(!header_and_row(&placed, 100).0.contains("NODE"));
+        assert!(!header_and_row(&pod(None), 200).0.contains("NODE"));
+        assert!(column_contains(&placed, "worker-1"));
+    }
+
+    #[test]
     fn node_list_shows_gauges_roles_and_addresses() {
         use ratatui::{Terminal, backend::TestBackend};
         let item = Item {
             selectable: Default::default(),
             forwarded: false,
+            on_node: String::new(),
             name: "n1".into(),
             status: "Ready".into(),
             created: 0,
@@ -6500,6 +6618,7 @@ mod tests {
         let item = Item {
             selectable: Default::default(),
             forwarded: false,
+            on_node: String::new(),
             name: "web".into(),
             status: "Available".into(),
             created: 0,
@@ -6555,6 +6674,7 @@ mod tests {
         let item = |status: &str| Item {
             selectable: Default::default(),
             forwarded: false,
+            on_node: String::new(),
             name: "cm".into(),
             status: status.into(),
             created: 0,
@@ -6633,6 +6753,7 @@ mod tests {
         let item = |name: &str, status: &str, extra: &str| Item {
             selectable: Default::default(),
             forwarded: false,
+            on_node: String::new(),
             name: name.into(),
             status: status.into(),
             created: 0,
@@ -6734,6 +6855,7 @@ mod tests {
             selectable: Default::default(),
             name: name.into(),
             forwarded: false,
+            on_node: String::new(),
             status: status.into(),
             created,
             labels: vec![],

@@ -200,6 +200,9 @@ fn dyn_item(
             o.name_any()
         },
         forwarded: false,
+        on_node: workload
+            .and_then(|w| panes::pinned_node(w, o))
+            .unwrap_or_default(),
         status: match (nodes, workload) {
             (Some(_), _) => nodes::status(o),
             (_, Some(w)) => panes::status(w, o),
