@@ -49,16 +49,20 @@ fn octal_modes(value: &mut Yaml) {
     }
 }
 
+/// What kubectl would send for this YAML, every field included, known to us or not.
+pub fn plain(mut parsed: Yaml) -> Result<Value, String> {
+    parsed.apply_merge().map_err(|e| e.to_string())?;
+    octal_modes(&mut parsed);
+    serde_json::to_value(parsed).map_err(|e| e.to_string())
+}
+
 /// The objects of a YAML file; a `List` counts as its items.
 pub fn documents(text: &str) -> Result<Vec<Value>, String> {
     use serde::Deserialize;
     let mut found = Vec::new();
     for document in serde_yaml_ng::Deserializer::from_str(text) {
-        let mut parsed = Yaml::deserialize(document).map_err(|e| e.to_string())?;
-        parsed.apply_merge().map_err(|e| e.to_string())?;
-        octal_modes(&mut parsed);
-        let value = serde_json::to_value(parsed).map_err(|e| e.to_string())?;
-        match value {
+        let parsed = Yaml::deserialize(document).map_err(|e| e.to_string())?;
+        match plain(parsed)? {
             Value::Null => {}
             v if v["kind"] == "List" => {
                 found.extend(v["items"].as_array().cloned().unwrap_or_default())

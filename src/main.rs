@@ -3295,7 +3295,7 @@ async fn delete_obj<K: Kind>(api: &Api<K>, name: &str) -> String {
 async fn replace_strictly<K: Kind>(
     api: &Api<K>,
     name: &str,
-    obj: &DynamicObject,
+    obj: &k8s_openapi::serde_json::Value,
 ) -> anyhow::Result<()> {
     let body = k8s_openapi::serde_json::to_vec(obj)?;
     let request = kube::core::Request::new(api.resource_url());
@@ -3314,7 +3314,7 @@ async fn replace_strictly<K: Kind>(
 async fn replace_obj<K: Kind>(
     api: &Api<K>,
     name: &str,
-    obj: &DynamicObject,
+    obj: &k8s_openapi::serde_json::Value,
     file: &Path,
 ) -> String {
     match replace_strictly(api, name, obj).await {
@@ -3480,7 +3480,7 @@ fn copy(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> anyhow::Resul
 fn edit_obj<K: Kind>(
     terminal: &mut DefaultTerminal,
     obj: &K,
-) -> anyhow::Result<Option<(String, DynamicObject, PathBuf)>> {
+) -> anyhow::Result<Option<(String, k8s_openapi::serde_json::Value, PathBuf)>> {
     let name = obj.name_any();
     let mut copy = obj.clone();
     copy.meta_mut().managed_fields = None; // noise, kubectl hides it too
@@ -3522,7 +3522,12 @@ fn edit_obj<K: Kind>(
         }
     };
     let failed = (!status.success()).then(|| format!("editor exited with {status}"));
-    Ok(edited(&path, &before, failed)?.map(|obj| (name, obj, path)))
+    // not as an object of ours: that would drop a mistyped field before the server can refuse it
+    let Some(after) = edited::<serde_yaml_ng::Value>(&path, &before, failed)? else {
+        return Ok(None);
+    };
+    let obj = apply::plain(after).map_err(|e| anyhow::anyhow!("{KEPT}{}: {e}", path.display()))?;
+    Ok(Some((name, obj, path)))
 }
 
 /// What the editor left behind. An unchanged file is removed, a changed one stays on disk.
@@ -7477,10 +7482,11 @@ mod tests {
         let file = std::env::temp_dir().join(format!("kolombo-strict-{}", std::process::id()));
         std::fs::write(
             &file,
-            "apiVersion: v1\nkind: Pod\nmetadata: {name: p}\nspec: {nodeNmae: x}",
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: p, lables: {a: b}}\nspec: {nodeNmae: x}",
         )
         .unwrap();
-        let obj = edited::<DynamicObject>(&file, "", None).unwrap().unwrap();
+        let after = edited::<serde_yaml_ng::Value>(&file, "", None).unwrap();
+        let obj = apply::plain(after.unwrap()).unwrap();
         let api: Api<Pod> = Api::namespaced(client, "n");
         let said = replace_obj(&api, "p", &obj, &file).await;
         assert!(
@@ -7491,7 +7497,10 @@ mod tests {
         let sent = sent.lock().unwrap();
         let request = "PUT /api/v1/namespaces/n/pods/p?fieldValidation=Strict ";
         assert!(sent[0].starts_with(request), "{sent:?}");
-        assert!(sent[0].contains("nodeNmae"), "{sent:?}");
+        assert!(
+            sent[0].contains("nodeNmae") && sent[0].contains("lables"),
+            "{sent:?}"
+        );
     }
 
     #[test]
