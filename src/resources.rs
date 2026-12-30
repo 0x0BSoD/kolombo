@@ -5,6 +5,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::APIResourceList;
 use kube::Client;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -194,14 +195,16 @@ async fn probe(client: &Client) -> Probe {
     }
     match crate::answered(client.list_api_groups()).await {
         Ok(groups) => {
+            // every version, the preferred one first: some kinds are served only in another
             let versions: Vec<(String, String)> = groups
                 .groups
                 .into_iter()
-                .filter_map(|g| {
-                    let version = g
-                        .preferred_version
-                        .or_else(|| g.versions.into_iter().next())?;
-                    Some((g.name, version.group_version))
+                .flat_map(|g| {
+                    let preferred = g.preferred_version.map(|v| v.group_version);
+                    let mut versions: Vec<String> =
+                        g.versions.into_iter().map(|v| v.group_version).collect();
+                    versions.sort_by_key(|v| Some(v) != preferred.as_ref()); // stable
+                    versions.into_iter().map(move |v| (g.name.clone(), v))
                 })
                 .collect();
             let lists = futures::future::join_all(
@@ -216,6 +219,8 @@ async fn probe(client: &Client) -> Probe {
                     Err(_) => failed.push(group),
                 }
             }
+            let mut seen = HashSet::new();
+            out.retain(|r| seen.insert((r.group.clone(), r.name.clone())));
         }
         Err(_) => listed = false,
     }
@@ -270,8 +275,11 @@ impl Catalog {
         }
         let mut types = probe.types;
         let previous = self.get();
-        let kept = previous.iter().filter(|r| probe.failed.contains(&r.group));
-        types.extend(kept.cloned());
+        for r in previous.iter().filter(|r| probe.failed.contains(&r.group)) {
+            if find(&types, &r.group, &r.name).is_none() {
+                types.push(r.clone());
+            }
+        }
         self.store(types);
     }
 
@@ -434,5 +442,49 @@ mod tests {
         assert!(catalog.get().contains(&crd) && catalog.get().len() == 3);
         catalog.update(probe(true, &[]));
         assert!(!catalog.get().contains(&crd), "a deleted CRD goes");
+    }
+
+    /// Discovery of one group with two versions; `core` answers for `/api/v1`.
+    fn served(uri: &str, core: (u16, String)) -> (u16, String) {
+        let list = |version: &str, kinds: &[(&str, &str)]| {
+            let kinds: Vec<String> = kinds
+                .iter()
+                .map(|(name, kind)| {
+                    format!(
+                        r#"{{"name": "{name}", "singularName": "", "namespaced": true, "kind": "{kind}", "verbs": ["list", "watch"]}}"#
+                    )
+                })
+                .collect();
+            let body = format!(
+                r#"{{"kind": "APIResourceList", "groupVersion": "{version}", "resources": [{}]}}"#,
+                kinds.join(",")
+            );
+            (200, body)
+        };
+        match uri.split('?').next().unwrap() {
+            "/api/v1" => core,
+            "/apis" => (
+                200,
+                r#"{"kind": "APIGroupList", "groups": [{"name": "gw.io", "versions": [{"groupVersion": "gw.io/v1alpha2", "version": "v1alpha2"}, {"groupVersion": "gw.io/v1", "version": "v1"}], "preferredVersion": {"groupVersion": "gw.io/v1", "version": "v1"}}]}"#.into(),
+            ),
+            "/apis/gw.io/v1" => list("gw.io/v1", &[("httproutes", "HTTPRoute")]),
+            "/apis/gw.io/v1alpha2" => list(
+                "gw.io/v1alpha2",
+                &[("httproutes", "HTTPRoute"), ("tcproutes", "TCPRoute")],
+            ),
+            _ => crate::fake::status(404, "not served"),
+        }
+    }
+
+    const CORE: &str = r#"{"kind": "APIResourceList", "groupVersion": "v1", "resources": [{"name": "secrets", "singularName": "secret", "namespaced": true, "kind": "Secret", "verbs": ["list", "watch"]}]}"#;
+
+    #[tokio::test]
+    async fn kinds_of_every_version_are_found_in_the_preferred_one() {
+        let client = crate::fake::client(|uri| Some(served(uri, (200, CORE.into()))));
+        let types = discover(&client).await;
+        let version = |name: &str| find(&types, "gw.io", name).unwrap().version;
+        assert_eq!(version("httproutes"), "v1");
+        assert_eq!(version("tcproutes"), "v1alpha2");
+        assert_eq!(types.iter().filter(|r| r.name == "httproutes").count(), 1);
     }
 }

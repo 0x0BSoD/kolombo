@@ -108,7 +108,9 @@ fn target(
     let info = types
         .iter()
         .find(|t| t.group == group && t.kind == kind)
-        .ok_or_else(|| format!("the cluster does not serve {api_version} {kind}"))?;
+        .ok_or_else(|| {
+            format!("the cluster does not serve {api_version} {kind}, or did not answer")
+        })?;
     let gvk = GroupVersionKind::gvk(group, version, kind);
     let resource = ApiResource::from_gvk_with_plural(&gvk, &info.name);
     let name = doc["metadata"]["name"].as_str().unwrap_or_default();
