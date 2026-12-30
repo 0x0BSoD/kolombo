@@ -3040,23 +3040,29 @@ fn render_modal(
             frame.set_cursor_position((input.x + 2 + query.chars().count() as u16, input.y));
         }
         Modal::Scale { key, kind, input } => {
+            // whole, however long the name is
+            let mut lines: Vec<Line> = cut_rows(&format!("Scale {kind} \"{key}\""), 44)
+                .into_iter()
+                .map(Line::from)
+                .collect();
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled("replicas: ", Style::new().fg(crate::theme::DIM)),
+                Span::raw(input.as_str()),
+            ]));
+            let rows = lines.len() as u16;
             let area = frame
                 .area()
-                .centered(Constraint::Length(46), Constraint::Length(5));
+                .centered(Constraint::Length(46), Constraint::Length(rows + 2));
             frame.render_widget(Clear, area);
-            let lines = vec![
-                Line::from(format!("Scale {kind} \"{key}\"")),
-                Line::raw(""),
-                Line::from(vec![
-                    Span::styled("replicas: ", Style::new().fg(crate::theme::DIM)),
-                    Span::raw(input.as_str()),
-                ]),
-            ];
             frame.render_widget(
                 Paragraph::new(lines).block(Block::bordered().title(" Scale (↑↓ ±1, Enter, Esc) ")),
                 area,
             );
-            frame.set_cursor_position((area.x + 1 + 10 + input.chars().count() as u16, area.y + 3));
+            frame.set_cursor_position((
+                area.x + 1 + 10 + input.chars().count() as u16,
+                area.y + rows,
+            ));
         }
         Modal::Quit { forwards, ops } => {
             let mut text = Vec::new();
