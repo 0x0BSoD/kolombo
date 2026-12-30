@@ -446,15 +446,23 @@ pub fn refresh_patch(hard: bool) -> Value {
 }
 
 /// `S`: what the Argo CD CLI does, an `operation` on the Application. The revision is left out, so
-/// the controller syncs to the target revision (right for multi-source apps too).
+/// the controller syncs to the target revision (right for multi-source apps too). The controller
+/// does not look at the sync policy of the app for an operation, so its options are copied.
 pub fn sync_patch(app: &DynamicObject) -> Result<Value, &'static str> {
     let running = app.data["status"]["operationState"]["phase"] == "Running";
     if running || !app.data["operation"].is_null() {
         return Err("a sync is already in progress");
     }
-    Ok(
-        k8s_openapi::serde_json::json!({"operation": {"initiatedBy": {"username": "kolombo"}, "sync": {}}}),
-    )
+    let policy = &app.data["spec"]["syncPolicy"];
+    let mut operation =
+        k8s_openapi::serde_json::json!({"initiatedBy": {"username": "kolombo"}, "sync": {}});
+    if policy["syncOptions"].is_array() {
+        operation["sync"]["syncOptions"] = policy["syncOptions"].clone();
+    }
+    if policy["retry"].is_object() {
+        operation["retry"] = policy["retry"].clone();
+    }
+    Ok(k8s_openapi::serde_json::json!({ "operation": operation }))
 }
 
 /// `p`: Argo CD has no pause, so drop `automated` and park it in an annotation; the next `p` puts it back.
@@ -642,5 +650,18 @@ mod tests {
             refresh_patch(true)["metadata"]["annotations"]["argocd.argoproj.io/refresh"],
             "hard"
         );
+    }
+
+    #[test]
+    fn a_manual_sync_keeps_the_options_of_the_app() {
+        let app = obj(
+            r#"{"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {"name": "a"}, "spec": {"syncPolicy": {"syncOptions": ["CreateNamespace=true"], "retry": {"limit": 3}}}}"#,
+        );
+        let patch = sync_patch(&app).unwrap();
+        assert_eq!(
+            patch["operation"]["sync"]["syncOptions"][0],
+            "CreateNamespace=true"
+        );
+        assert_eq!(patch["operation"]["retry"]["limit"], 3);
     }
 }
