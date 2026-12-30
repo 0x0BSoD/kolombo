@@ -2255,6 +2255,30 @@ impl Drop for Session {
     }
 }
 
+/// `config` with an auth plugin that may not use the terminal; None when that changes nothing.
+fn without_prompts(config: &kube::Config) -> Option<kube::Config> {
+    use kube::config::ExecInteractiveMode::Never;
+    let mut config = config.clone();
+    let exec = config.auth_info.exec.as_mut()?;
+    if exec.interactive_mode == Some(Never) {
+        return None;
+    }
+    exec.interactive_mode = Some(Never);
+    Some(config)
+}
+
+/// Creating a client runs the auth plugin and waits for it, so it gets a thread of its own: one
+/// that hangs then blocks neither the other tasks nor quitting.
+async fn build_client(config: kube::Config) -> anyhow::Result<Client> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let rt = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let _runtime = rt.enter();
+        let _ = tx.send(Client::try_from(config));
+    });
+    Ok(rx.await??)
+}
+
 /// Connect to the named kubeconfig context, or to the current one.
 async fn connect(context: Option<&str>) -> anyhow::Result<Session> {
     let (client, name) = match context {
@@ -2265,8 +2289,18 @@ async fn connect(context: Option<&str>) -> anyhow::Result<Session> {
             debug(|| {
                 "creating client (runs the auth plugin, if any, possibly several times)".into()
             });
-            let client = Client::try_from(config)?;
+            let quiet = without_prompts(&config);
+            let mut client = build_client(config).await?;
             debug(|| "client created".into());
+            // The login above could ask questions. Later token refreshes must not: the UI has the
+            // terminal by then. If the plugin cannot do without, keep the client that works.
+            if let Some(quiet) = quiet {
+                let limit = Duration::from_secs(10);
+                match tokio::time::timeout(limit, build_client(quiet)).await {
+                    Ok(Ok(c)) => client = c,
+                    _ => debug(|| "the auth plugin needs the terminal, even to refresh".into()),
+                }
+            }
             (client, current_context())
         }
         Some(c) => {
@@ -2274,10 +2308,10 @@ async fn connect(context: Option<&str>) -> anyhow::Result<Session> {
                 context: Some(c.to_string()),
                 ..Default::default()
             };
-            (
-                Client::try_from(kube::Config::from_kubeconfig(&options).await?)?,
-                c.to_string(),
-            )
+            // the UI is on the terminal: a plugin that asks for something there would garble it
+            let config = kube::Config::from_kubeconfig(&options).await?;
+            let config = without_prompts(&config).unwrap_or(config);
+            (build_client(config).await?, c.to_string())
         }
     };
     let api: Api<Namespace> = Api::all(client.clone());
@@ -6513,6 +6547,25 @@ mod tests {
         assert!(container_view::build(&pod, "nope", false).is_none());
         assert_eq!(d.yaml["name"].as_str(), Some("app"));
         d.assert_basics();
+    }
+
+    #[tokio::test]
+    async fn an_auth_plugin_is_kept_off_the_terminal() {
+        use kube::config::ExecInteractiveMode;
+        let mut config = kube::Config::new("https://127.0.0.1:1".parse().unwrap());
+        assert!(without_prompts(&config).is_none());
+        // answers only when it was told not to interact
+        let script = r#"case "$KUBERNETES_EXEC_INFO" in *'"interactive":false'*) echo '{"apiVersion": "client.authentication.k8s.io/v1", "kind": "ExecCredential", "status": {"token": "t"}}';; *) exit 1;; esac"#;
+        let exec = format!(
+            "{{apiVersion: client.authentication.k8s.io/v1, command: sh, args: [-c, {}]}}",
+            k8s_openapi::serde_json::to_string(script).unwrap()
+        );
+        config.auth_info.exec = Some(serde_yaml_ng::from_str(&exec).unwrap());
+        let quiet = without_prompts(&config).unwrap();
+        let mode = &quiet.auth_info.exec.as_ref().unwrap().interactive_mode;
+        assert!(*mode == Some(ExecInteractiveMode::Never));
+        assert!(without_prompts(&quiet).is_none());
+        build_client(quiet).await.unwrap();
     }
 
     #[test]
