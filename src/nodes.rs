@@ -22,7 +22,7 @@ pub struct NodeCols {
     pub os: String,
     pub cpu_alloc: Option<u64>,  // millicores
     pub mem_alloc: Option<u64>,  // bytes
-    pub pods: usize,             // pods running or pending on the node
+    pub pods: Option<usize>,     // pods running or pending on the node; None = cannot tell
     pub pods_alloc: Option<u64>, // how many it may hold
 }
 
@@ -87,7 +87,7 @@ fn text(o: &DynamicObject, path: &[&str]) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
-pub fn cols(o: &DynamicObject, pods: usize) -> NodeCols {
+pub fn cols(o: &DynamicObject, pods: Option<usize>) -> NodeCols {
     let alloc = &o.data["status"]["allocatable"];
     NodeCols {
         roles: roles(o),
@@ -98,6 +98,15 @@ pub fn cols(o: &DynamicObject, pods: usize) -> NodeCols {
         mem_alloc: alloc["memory"].as_str().and_then(parse_mem),
         pods,
         pods_alloc: alloc["pods"].as_str().and_then(|p| p.parse().ok()),
+    }
+}
+
+/// Pods per node name, or None while the pods could not be listed.
+pub struct PodCounts(pub Option<HashMap<String, usize>>);
+
+impl PodCounts {
+    pub fn of(&self, node: &str) -> Option<usize> {
+        Some(self.0.as_ref()?.get(node).copied().unwrap_or(0))
     }
 }
 
@@ -155,7 +164,7 @@ pub struct NodeExtra {
 }
 
 /// Bars (live usage included when metrics-server answered) and conditions for the details view.
-pub fn extra(o: &DynamicObject, usage: Option<&Usage>, pods: usize) -> NodeExtra {
+pub fn extra(o: &DynamicObject, usage: Option<&Usage>, pods: Option<usize>) -> NodeExtra {
     let c = cols(o, pods);
     let ratio = |used: Option<u64>, alloc: Option<u64>| match (used, alloc) {
         (Some(u), Some(a)) if a > 0 => u as f64 / a as f64,
@@ -184,10 +193,10 @@ pub fn extra(o: &DynamicObject, usage: Option<&Usage>, pods: usize) -> NodeExtra
             label: "Pods",
             detail: format!(
                 "{}/{}",
-                c.pods,
+                c.pods.map_or("-".into(), |p| p.to_string()),
                 c.pods_alloc.map_or("-".into(), |a| a.to_string())
             ),
-            ratio: ratio(Some(c.pods as u64), c.pods_alloc),
+            ratio: ratio(c.pods.map(|p| p as u64), c.pods_alloc),
         },
     ];
     let conditions = o.data["status"]["conditions"]
@@ -228,7 +237,7 @@ pub fn extra(o: &DynamicObject, usage: Option<&Usage>, pods: usize) -> NodeExtra
 /// Rows of the Info box.
 pub fn info_rows(o: &DynamicObject) -> Vec<Line<'static>> {
     let dim = Style::new().fg(crate::theme::DIM);
-    let c = cols(o, 0);
+    let c = cols(o, None);
     let taints: Vec<String> = o.data["spec"]["taints"]
         .as_array()
         .into_iter()
@@ -296,7 +305,7 @@ mod tests {
     #[test]
     fn reads_roles_status_addresses_and_allocatable() {
         let n = node();
-        let c = cols(&n, 12);
+        let c = cols(&n, Some(12));
         assert_eq!(c.roles, "control-plane,etcd");
         assert_eq!(status(&n), "Ready,SchedulingDisabled");
         assert_eq!(
@@ -310,7 +319,7 @@ mod tests {
                 cpu: 392,
                 mem: 790 << 20,
             }),
-            12,
+            Some(12),
         );
         assert!((x.bars[0].ratio - 0.1).abs() < 0.001);
         assert_eq!(x.bars[2].detail, "12/110");
@@ -323,7 +332,7 @@ mod tests {
                 .iter()
                 .any(|l| l.to_string().contains("10.0.0.5"))
         );
-        assert_eq!((c.pods, c.pods_alloc), (12, Some(110)));
+        assert_eq!((c.pods, c.pods_alloc), (Some(12), Some(110)));
     }
 
     #[test]
@@ -332,11 +341,17 @@ mod tests {
             r#"{metadata: {name: n}, status: {conditions: [{type: DiskPressure, status: Unknown}, {type: PIDPressure, status: "False"}, {type: Ready, status: Unknown}]}}"#,
         )
         .unwrap();
-        let ok: Vec<bool> = extra(&node, None, 0)
+        let ok: Vec<bool> = extra(&node, None, None)
             .conditions
             .iter()
             .map(|c| c.ok)
             .collect();
         assert_eq!(ok, [false, true, false]);
+    }
+
+    #[test]
+    fn pods_that_could_not_be_listed_are_not_zero_pods() {
+        assert_eq!(PodCounts(None).of("n"), None);
+        assert_eq!(PodCounts(Some(HashMap::new())).of("n"), Some(0));
     }
 }

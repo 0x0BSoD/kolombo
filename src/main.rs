@@ -3837,7 +3837,7 @@ fn render_list(
                         Cell::from(nc.roles.clone()),
                         Cell::from(gauge(u.map(|u| u.cpu), nc.cpu_alloc, cpu_text)),
                         Cell::from(gauge(u.map(|u| u.mem), nc.mem_alloc, mem_text)),
-                        Cell::from(gauge(Some(nc.pods as u64), nc.pods_alloc, count_text)),
+                        Cell::from(gauge(nc.pods.map(|p| p as u64), nc.pods_alloc, count_text)),
                         Cell::from(nc.version.clone()),
                         Cell::from(nc.ip.clone()),
                         Cell::from(nc.os.clone()),
@@ -6729,7 +6729,7 @@ mod tests {
                 os: "Ubuntu 24.04".into(),
                 cpu_alloc: Some(4000),
                 mem_alloc: Some(8 << 30),
-                pods: 55,
+                pods: Some(55),
                 pods_alloc: Some(110),
             }),
         };
@@ -6976,7 +6976,7 @@ mod tests {
             os: "Ubuntu".into(),
             cpu_alloc: None,
             mem_alloc: None,
-            pods: 0,
+            pods: Some(0),
             pods_alloc: None,
         });
         for q in ["control", "0.0.5"] {
