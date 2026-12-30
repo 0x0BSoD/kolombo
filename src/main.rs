@@ -4334,6 +4334,7 @@ impl<'a> App<'a> {
         let namespace = match views::level(&self.stack) {
             View::Generic(g) => g.scope.clone(),
             View::Listing(l) => l.pods.as_ref().and_then(|p| p.scope.clone()),
+            View::Issues(i) => i.scope.clone(),
             _ => None,
         };
         match apply::ApplyView::open(self.rt, self.client, path.trim(), namespace) {
@@ -4389,8 +4390,12 @@ impl<'a> App<'a> {
             View::Listing(l) => l.pods.as_ref().map(|p| p.scope.clone()),
             _ => None,
         };
-        let dashboard = self.stack.iter().any(|v| matches!(v, View::Dashboard(_)));
-        let scope = listed_scope.clone().unwrap_or_else(|| match dashboard {
+        // these hide the namespace list, so its highlight means nothing to the user
+        let covered = self
+            .stack
+            .iter()
+            .any(|v| matches!(v, View::Dashboard(_) | View::Helm(_)));
+        let scope = listed_scope.clone().unwrap_or_else(|| match covered {
             true => self.state.namespace.clone(),
             false => highlighted,
         });

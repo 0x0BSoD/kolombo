@@ -1135,3 +1135,17 @@ fn another_namespace_keeps_the_node_of_a_pod_list() {
         assert_eq!(filter.fields.as_deref(), Some("spec.nodeName=worker-1"));
     });
 }
+
+#[test]
+fn a_command_from_helm_goes_to_the_last_namespace() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.app.state.namespace = Some("last".into());
+        h.open("helm");
+        h.open("deploy");
+        assert_eq!(
+            views::generic(&h.app.stack).unwrap().scope.as_deref(),
+            Some("last")
+        );
+    });
+}
