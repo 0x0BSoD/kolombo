@@ -795,15 +795,11 @@ impl Fmt {
             return vec![Line::from(head)];
         }
         let room = self.width.saturating_sub(self.prefix_width()).max(10);
-        let chars: Vec<char> = text.chars().collect();
-        if chars.is_empty() {
-            return vec![Line::from(head)];
-        }
-        chars
-            .chunks(room)
+        crate::cut_rows(text, room)
+            .into_iter()
             .enumerate()
-            .map(|(i, c)| {
-                let part = Span::styled(c.iter().collect::<String>(), style);
+            .map(|(i, row)| {
+                let part = Span::styled(row, style);
                 if i == 0 {
                     let mut first = head.clone();
                     first.push(part);

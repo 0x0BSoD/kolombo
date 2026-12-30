@@ -105,19 +105,13 @@ fn notes(lines: Vec<String>) -> impl Iterator<Item = Shown> {
 
 /// `lines` cut to `width`, so that scrolling counts what is on the screen.
 fn wrap(lines: &[Shown], width: usize) -> Vec<Shown> {
-    let mut out = Vec::new();
-    for (mark, text) in lines {
-        let chars: Vec<char> = text.chars().collect();
-        if chars.is_empty() {
-            out.push((*mark, String::new()));
-        }
-        out.extend(
-            chars
-                .chunks(width.max(1))
-                .map(|c| (*mark, c.iter().collect())),
-        );
-    }
-    out
+    lines
+        .iter()
+        .flat_map(|(mark, text)| {
+            let rows = crate::cut_rows(text, width.max(1));
+            rows.into_iter().map(|row| (*mark, row))
+        })
+        .collect()
 }
 
 /// Where one document goes, and how to call it.

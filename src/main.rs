@@ -7486,4 +7486,15 @@ mod tests {
         assert!(sent[0].starts_with(request), "{sent:?}");
         assert!(sent[0].contains("nodeNmae"), "{sent:?}");
     }
+
+    #[test]
+    fn rows_are_cut_by_the_columns_they_take() {
+        assert_eq!(cut_rows("abcde", 2), ["ab", "cd", "e"]);
+        assert_eq!(cut_rows("日本語", 4), ["日本", "語"]);
+        assert_eq!(cut_rows("a日本", 2), ["a", "日", "本"]);
+        assert_eq!(
+            (cut_rows("", 3), cut_rows("日", 1)),
+            (vec!["".into()], vec!["日".into()])
+        );
+    }
 }
