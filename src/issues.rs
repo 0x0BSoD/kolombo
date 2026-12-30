@@ -119,26 +119,40 @@ fn deployment(d: &Deployment, now: i64) -> Verdict {
     overdue(since, now).then(|| ("Not available".into(), since))
 }
 
-/// Pods that do not exist. Ones that exist and are not ready have rows of their own, with a grace
-/// period the set cannot give: it does not say since when it is short.
-fn short_of(ready: i32, want: i32, existing: i32, created: Option<i64>, now: i64) -> Verdict {
-    (existing < want && overdue(created, now)).then(|| (format!("{ready}/{want} ready"), None))
+/// Pods that do not exist. Ones that exist and are not ready have rows of their own. A set does not
+/// say since when it is short: `Issues` gives it the grace period, from when it was first seen.
+fn short_of(ready: i32, want: i32, existing: i32) -> Verdict {
+    (existing < want).then(|| (format!("{ready}/{want} ready"), None))
 }
 
-fn stateful_set(s: &StatefulSet, now: i64) -> Verdict {
+fn stateful_set(s: &StatefulSet, _now: i64) -> Verdict {
     let status = s.status.as_ref()?;
     let want = s.spec.replicas.unwrap_or(1);
-    let created = secs(s.metadata.creation_timestamp.as_ref());
-    let ready = status.ready_replicas.unwrap_or(0);
-    short_of(ready, want, status.replicas, created, now)
+    short_of(status.ready_replicas.unwrap_or(0), want, status.replicas)
 }
 
-fn daemon_set(d: &DaemonSet, now: i64) -> Verdict {
+fn daemon_set(d: &DaemonSet, _now: i64) -> Verdict {
     let status = d.status.as_ref()?;
     let want = status.desired_number_scheduled;
-    let created = secs(d.metadata.creation_timestamp.as_ref());
-    let existing = status.current_number_scheduled;
-    short_of(status.number_ready, want, existing, created, now)
+    short_of(status.number_ready, want, status.current_number_scheduled)
+}
+
+/// (plural, namespace, name) of a set that is short of pods, and when it was first seen like that.
+type Short = HashMap<(&'static str, Option<String>, String), i64>;
+
+/// Take the sets out that were first seen short only just now. How long the others have been, nobody
+/// knows: that is longer than we have been watching.
+fn settle(rows: &mut Vec<Problem>, short: &mut Short, now: i64) {
+    let before = std::mem::take(short);
+    rows.retain_mut(|p| {
+        if !matches!(p.plural, "statefulsets" | "daemonsets") {
+            return true;
+        }
+        let key = (p.plural, p.namespace.clone(), p.name.clone());
+        let first = before.get(&key).copied().unwrap_or(now);
+        short.insert(key, first);
+        overdue(Some(first), now)
+    });
 }
 
 fn job(j: &Job) -> Verdict {
@@ -245,6 +259,7 @@ pub enum Act {
 pub struct Issues {
     pub scope: Option<String>,
     sources: Vec<Source>,
+    short: Short,
     rows: Vec<Problem>, // as last drawn: keys act on what was on screen
     table: TableState,
 }
@@ -289,6 +304,7 @@ impl Issues {
         Self {
             scope,
             sources,
+            short: Short::new(),
             rows: Vec::new(),
             table: TableState::default(),
         }
@@ -314,6 +330,7 @@ impl Issues {
             rows[start..]
                 .sort_by(|a: &Problem, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         }
+        settle(&mut rows, &mut self.short, now);
         let at = kept.and_then(|k| {
             rows.iter()
                 .position(|r| (r.kind, &r.namespace, &r.name) == (k.kind, &k.namespace, &k.name))
@@ -344,7 +361,22 @@ impl Issues {
             .filter(|s| !s.watch.listed())
             .map(|s| s.plural)
             .collect();
-        (!loading.is_empty()).then(|| format!("loading {}", loading.join(", ")))
+        if !loading.is_empty() {
+            return Some(format!("loading {}", loading.join(", ")));
+        }
+        let shown = |(plural, ns, name): &&(&str, Option<String>, String)| {
+            let same = |p: &Problem| (p.plural, &p.namespace, &p.name) == (*plural, ns, name);
+            self.rows.iter().any(same)
+        };
+        let mut waiting: Vec<String> = (self.short.keys())
+            .filter(|key| !shown(key))
+            .map(|(_, ns, name)| format!("{}/{name}", ns.as_deref().unwrap_or_default()))
+            .collect();
+        waiting.sort();
+        (!waiting.is_empty()).then(|| {
+            let names = sanitize::clean(&waiting.join(", "));
+            format!("short of pods, listed if it lasts 2m: {names}")
+        })
     }
 
     pub fn render(&mut self, frame: &mut Frame, area: Rect, status: &str) {
@@ -474,5 +506,28 @@ mod tests {
             r#"{"status": {"conditions": [{"type": "Ready", "status": "Unknown"}, {"type": "DiskPressure", "status": "True"}]}}"#,
         );
         assert_eq!(node(&n, now).unwrap().0, "NotReady, DiskPressure");
+    }
+
+    #[test]
+    fn a_set_that_is_briefly_short_of_pods_is_not_a_problem() {
+        let row = || Problem {
+            kind: "StatefulSet",
+            group: "apps",
+            plural: "statefulsets",
+            namespace: Some("n".into()),
+            name: "db".into(),
+            what: "3/10 ready".into(),
+            since: None,
+        };
+        let mut short = Short::new();
+        let mut seen = |mut rows: Vec<Problem>, now| {
+            settle(&mut rows, &mut short, now);
+            rows.first().map(|p| p.since)
+        };
+        assert_eq!(seen(vec![row()], 1000), None);
+        assert_eq!(seen(vec![row()], 1000 + GRACE), None);
+        assert_eq!(seen(vec![row()], 1001 + GRACE), Some(None));
+        assert_eq!(seen(vec![], 1002 + GRACE), None);
+        assert_eq!(seen(vec![row()], 1003 + GRACE), None, "it starts over");
     }
 }

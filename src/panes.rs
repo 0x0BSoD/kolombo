@@ -282,17 +282,6 @@ pub(crate) fn images(o: &DynamicObject) -> String {
     }
 }
 
-fn selector(o: &DynamicObject) -> String {
-    let labels = &o.data["spec"]["selector"]["matchLabels"];
-    labels
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(k, v)| format!("{k}={}", text(v)))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 /// `spec.selector` as a label-selector string for the API (`app=web,tier in (a,b),!canary`).
 /// Workloads use `matchLabels`/`matchExpressions`; Services and ReplicationControllers use a plain map.
 pub fn label_selector(o: &DynamicObject) -> String {
@@ -704,7 +693,7 @@ pub fn info_rows(w: Pane, o: &DynamicObject) -> Vec<Line<'static>> {
         _ => {}
     }
     if w != Pane::ControllerRevision {
-        rows.push(field("Selector", Span::raw(selector(o))));
+        rows.push(field("Selector", Span::raw(label_selector(o))));
         let containers = pod_containers(o);
         let imgs = containers
             .iter()

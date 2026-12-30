@@ -57,6 +57,7 @@ struct LogLine {
 struct Buf {
     lines: VecDeque<LogLine>, // sorted by ts
     names: Vec<String>,       // one label per followed container; LogLine::container indexes it
+    top: usize, // first shown line while not following; here, because `push` moves the lines
 }
 
 /// Keep the end of a long label: for pods it is the part that tells them apart.
@@ -108,8 +109,13 @@ fn push(shared: &Mutex<Buf>, line: LogLine) {
         b.lines.partition_point(|l| l.ts <= line.ts)
     };
     b.lines.insert(at, line);
+    // keep the same line at the top, except at the very start: that stays the start
+    if b.top > 0 && at <= b.top {
+        b.top += 1;
+    }
     if b.lines.len() > CAP + 1000 {
         b.lines.drain(..1000); // drop in chunks so this is not O(n) per line
+        b.top = b.top.saturating_sub(1000);
     }
 }
 
@@ -322,7 +328,6 @@ pub struct LogView {
     query: String,  // search text, matched ignoring ASCII case
     typing: bool,   // the search text is being typed
     only: bool,     // show matching lines only
-    top: usize,     // first shown line while not following
     hscroll: usize, // columns skipped when not wrapping
     height: usize,  // body rows, learned at render time
     shared: Arc<Mutex<Buf>>,
@@ -371,7 +376,6 @@ impl LogView {
             query: String::new(),
             typing: false,
             only: true,
-            top: 0,
             hscroll: 0,
             height: 1,
             shared: Arc::default(),
@@ -432,8 +436,7 @@ impl LogView {
         for t in self.tasks.drain(..) {
             t.abort();
         }
-        self.top = 0;
-        self.start();
+        self.start(); // a new buffer, read from its top
     }
 
     /// Keys are search text right now, not commands.
@@ -453,10 +456,10 @@ impl LogView {
     fn scroll(&mut self, down: bool, count: usize) {
         self.follow = false; // scrolling by hand always stops autoscroll
         let needle = self.filter();
-        let buf = self.shared.lock().unwrap();
+        let mut buf = self.shared.lock().unwrap();
         for _ in 0..count {
-            match next_match(&buf.lines, self.top, down, &needle) {
-                Some(i) => self.top = i,
+            match next_match(&buf.lines, buf.top, down, &needle) {
+                Some(i) => buf.top = i,
                 None => break,
             }
         }
@@ -477,9 +480,9 @@ impl LogView {
             return;
         }
         let needle = self.query.to_ascii_lowercase();
-        let buf = self.shared.lock().unwrap();
-        if let Some(i) = next_match(&buf.lines, self.top, down, &needle) {
-            self.top = i;
+        let mut buf = self.shared.lock().unwrap();
+        if let Some(i) = next_match(&buf.lines, buf.top, down, &needle) {
+            buf.top = i;
             self.follow = false;
         }
     }
@@ -537,7 +540,7 @@ impl LogView {
             KeyCode::PageUp => self.scroll(false, self.height),
             KeyCode::Char('g') => {
                 self.follow = false;
-                self.top = 0;
+                self.shared.lock().unwrap().top = 0;
             }
             KeyCode::Char('G') => self.follow = true,
             KeyCode::Char('l') | KeyCode::Right if !self.wrap => self.hscroll += 8,
@@ -573,7 +576,7 @@ impl LogView {
         let border = if self.full { 0 } else { 2 };
         self.height = area.height.saturating_sub(border).max(1) as usize;
         let (border, bare) = if self.full { (0, true) } else { (2, false) };
-        let buf = self.shared.lock().unwrap();
+        let mut buf = self.shared.lock().unwrap();
         let multi = buf.names.len() > 1;
         let name_w = if multi {
             buf.names
@@ -604,6 +607,7 @@ impl LogView {
             }
             rows
         };
+        let top;
         let rows: Vec<Line> = if self.follow {
             // Walk back from the newest line until the screen is full.
             let (mut acc, mut count, mut i) = (Vec::new(), 0, n);
@@ -616,13 +620,13 @@ impl LogView {
                 count += r.len();
                 acc.push(r);
             }
-            self.top = i; // so turning autoscroll off keeps what you see
+            top = i; // so turning autoscroll off keeps what you see
             let mut flat: Vec<Line> = acc.into_iter().rev().flatten().collect();
             flat.drain(..flat.len().saturating_sub(self.height));
             flat
         } else {
-            self.top = snap(&buf.lines, self.top.min(n.saturating_sub(1)), filter);
-            let (mut out, mut i) = (Vec::new(), self.top);
+            top = snap(&buf.lines, buf.top.min(n.saturating_sub(1)), filter);
+            let (mut out, mut i) = (Vec::new(), top);
             while i < n && out.len() < self.height {
                 if matches(&buf.lines[i], filter) {
                     out.extend(show(i));
@@ -632,6 +636,7 @@ impl LogView {
             out.truncate(self.height);
             out
         };
+        buf.top = top;
         drop(buf);
 
         if self.full {
@@ -790,15 +795,11 @@ impl Fmt {
             return vec![Line::from(head)];
         }
         let room = self.width.saturating_sub(self.prefix_width()).max(10);
-        let chars: Vec<char> = text.chars().collect();
-        if chars.is_empty() {
-            return vec![Line::from(head)];
-        }
-        chars
-            .chunks(room)
+        crate::cut_rows(text, room)
+            .into_iter()
             .enumerate()
-            .map(|(i, c)| {
-                let part = Span::styled(c.iter().collect::<String>(), style);
+            .map(|(i, row)| {
+                let part = Span::styled(row, style);
                 if i == 0 {
                     let mut first = head.clone();
                     first.push(part);
@@ -951,5 +952,27 @@ mod tests {
         // the notice, stamped with our clock, did not move the position
         let late = read(b"2026-01-01T00:00:06Z e\n").await;
         assert!(late.contains(&"e".to_string()), "{late:?}");
+    }
+
+    #[test]
+    fn the_line_being_read_stays_where_it_is() {
+        let shared = Mutex::new(Buf::default());
+        let line = |n: usize| {
+            let mut line = note_or_plain(0, &n.to_string(), false);
+            line.ts = n as i128;
+            line
+        };
+        (0..CAP + 1000).for_each(|n| push(&shared, line(n * 2)));
+        shared.lock().unwrap().top = 5000;
+        let top = || {
+            let b = shared.lock().unwrap();
+            b.lines[b.top].text.clone()
+        };
+        assert_eq!(top(), "10000");
+        push(&shared, line(101)); // late, and one too many: the oldest lines go
+        assert_eq!(
+            (top().as_str(), shared.lock().unwrap().top),
+            ("10000", 4001)
+        );
     }
 }

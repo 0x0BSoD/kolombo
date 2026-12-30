@@ -49,16 +49,20 @@ fn octal_modes(value: &mut Yaml) {
     }
 }
 
+/// What kubectl would send for this YAML, every field included, known to us or not.
+pub fn plain(mut parsed: Yaml) -> Result<Value, String> {
+    parsed.apply_merge().map_err(|e| e.to_string())?;
+    octal_modes(&mut parsed);
+    serde_json::to_value(parsed).map_err(|e| e.to_string())
+}
+
 /// The objects of a YAML file; a `List` counts as its items.
 pub fn documents(text: &str) -> Result<Vec<Value>, String> {
     use serde::Deserialize;
     let mut found = Vec::new();
     for document in serde_yaml_ng::Deserializer::from_str(text) {
-        let mut parsed = Yaml::deserialize(document).map_err(|e| e.to_string())?;
-        parsed.apply_merge().map_err(|e| e.to_string())?;
-        octal_modes(&mut parsed);
-        let value = serde_json::to_value(parsed).map_err(|e| e.to_string())?;
-        match value {
+        let parsed = Yaml::deserialize(document).map_err(|e| e.to_string())?;
+        match plain(parsed)? {
             Value::Null => {}
             v if v["kind"] == "List" => {
                 found.extend(v["items"].as_array().cloned().unwrap_or_default())
@@ -105,19 +109,13 @@ fn notes(lines: Vec<String>) -> impl Iterator<Item = Shown> {
 
 /// `lines` cut to `width`, so that scrolling counts what is on the screen.
 fn wrap(lines: &[Shown], width: usize) -> Vec<Shown> {
-    let mut out = Vec::new();
-    for (mark, text) in lines {
-        let chars: Vec<char> = text.chars().collect();
-        if chars.is_empty() {
-            out.push((*mark, String::new()));
-        }
-        out.extend(
-            chars
-                .chunks(width.max(1))
-                .map(|c| (*mark, c.iter().collect())),
-        );
-    }
-    out
+    lines
+        .iter()
+        .flat_map(|(mark, text)| {
+            let rows = crate::cut_rows(text, width.max(1));
+            rows.into_iter().map(|row| (*mark, row))
+        })
+        .collect()
 }
 
 /// Where one document goes, and how to call it.
@@ -296,6 +294,14 @@ fn diff(old: &[String], new: &[String]) -> Vec<Shown> {
     shown
 }
 
+fn owned_by_others(e: &kube::core::Status) -> bool {
+    let causes = e.details.iter().flat_map(|d| &d.causes);
+    e.code == 409
+        && causes
+            .into_iter()
+            .any(|c| c.reason == "FieldManagerConflict")
+}
+
 pub struct Preview {
     pub lines: Vec<Shown>,
     pub changes: usize, // objects that would be created or changed, or could not be previewed
@@ -348,7 +354,8 @@ async fn preview(client: &Client, docs: &[Value], default_ns: &str, force: bool)
                     .push((Mark::Head, format!("{}: {what}", target.title)));
                 out.lines.extend(lines);
             }
-            (_, Err(kube::Error::Api(e))) if e.code == 409 => {
+            // any other conflict, such as an old resourceVersion in the file, is not for F to solve
+            (_, Err(kube::Error::Api(e))) if owned_by_others(&e) => {
                 out.conflicts += 1;
                 out.lines.push((
                     Mark::Head,
@@ -764,5 +771,17 @@ spec:
             sent[0].starts_with("/apis/gw.io/v1alpha2/namespaces/default/httproutes/r"),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn only_owned_fields_can_be_taken_over() {
+        let conflict = |details: &str| {
+            let json = format!(r#"{{"code": 409, "reason": "Conflict", "message": "m"{details}}}"#);
+            owned_by_others(&serde_json::from_str(&json).unwrap())
+        };
+        assert!(conflict(
+            r#", "details": {"causes": [{"reason": "FieldManagerConflict", "message": "m", "field": ".data.a"}]}"#
+        ));
+        assert!(!conflict(""), "an old resourceVersion");
     }
 }

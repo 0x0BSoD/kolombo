@@ -14,9 +14,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     symbols::Marker,
     text::{Line, Span},
-    widgets::{
-        Axis, Block, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table, TableState, Wrap,
-    },
+    widgets::{Axis, Block, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table, TableState},
 };
 
 /// Everything the pane draws, already turned into owned strings.
@@ -478,9 +476,39 @@ fn chart(
     );
 }
 
+/// The command, wrapped and with its own line breaks kept, in at most `COMMAND_ROWS` rows.
+fn command_rows(command: &[(&'static str, String)], width: usize) -> Vec<Line<'static>> {
+    const COMMAND_ROWS: usize = 6;
+    let dim = Style::new().fg(crate::theme::DIM);
+    if command.is_empty() {
+        return vec![Line::styled("<image default entrypoint>", dim)];
+    }
+    let room = width.saturating_sub(10).max(1); // after the label
+    let mut rows = Vec::new();
+    for (label, text) in command {
+        let parts = text.split('\n').flat_map(|l| crate::cut_rows(l, room));
+        for (i, part) in parts.enumerate() {
+            let label = if i == 0 { label } else { "" };
+            rows.push(field(
+                label,
+                Span::styled(part, Style::new().fg(Color::Green)),
+            ));
+        }
+    }
+    if rows.len() > COMMAND_ROWS {
+        let more = rows.len() - (COMMAND_ROWS - 1);
+        rows.truncate(COMMAND_ROWS - 1);
+        rows.push(Line::styled(
+            format!("... {more} more rows, y shows all"),
+            dim,
+        ));
+    }
+    rows
+}
+
 /// Layout, top to bottom:
 ///   Overview | Resources + Probes     what it is and how it is limited
-///   Command                           what it runs (wraps, never cut off)
+///   Command                           what it runs (wraps; says so when there is more)
 ///   Environment | Ports + Mounts      the long lists get the leftover height
 pub fn render(
     frame: &mut Frame,
@@ -497,22 +525,13 @@ pub fn render(
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
-    // Wrapped command text: count lines at the real width so the box is exactly tall enough.
-    let width = inner.width.saturating_sub(2).max(1) as usize;
-    let cmd_lines: usize = if d.command.is_empty() {
-        1
-    } else {
-        d.command
-            .iter()
-            .map(|(_, text)| (10 + text.chars().count()).div_ceil(width).max(1))
-            .sum()
-    };
+    let command = command_rows(&d.command, inner.width.saturating_sub(2) as usize);
     let top_h = (d.overview.len() as u16 + 2).max(d.resources.len() as u16 + 3 + 5);
     // The usage row only exists when metrics-server has samples for this container.
     let usage_h = if usage.is_some() { 10 } else { 0 };
     let [top, cmd, graphs, bottom] = Layout::vertical([
         Constraint::Length(top_h),
-        Constraint::Length(cmd_lines.min(6) as u16 + 2),
+        Constraint::Length(command.len() as u16 + 2),
         Constraint::Length(usage_h),
         Constraint::Fill(1),
     ])
@@ -564,23 +583,8 @@ pub fn render(
         probes,
     );
 
-    let lines: Vec<Line> = if d.command.is_empty() {
-        vec![Line::styled("<image default entrypoint>", dim)]
-    } else {
-        d.command
-            .iter()
-            .map(|(label, text)| {
-                field(
-                    label,
-                    Span::styled(text.clone(), Style::new().fg(Color::Green)),
-                )
-            })
-            .collect()
-    };
     frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(Block::bordered().border_style(dim).title(" Command ")),
+        Paragraph::new(command).block(Block::bordered().border_style(dim).title(" Command ")),
         cmd,
     );
 
@@ -714,5 +718,21 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(text.contains("CPU") && text.contains("limit 500m"));
+    }
+
+    #[test]
+    fn a_script_keeps_its_lines_and_says_when_it_is_cut() {
+        let rows = |text: &str| -> Vec<String> {
+            let rows = command_rows(&[("args", text.to_string())], 40);
+            rows.iter()
+                .map(|l| l.to_string().trim().to_string())
+                .collect()
+        };
+        assert_eq!(rows("set -e\nfoo"), ["args      set -e", "foo"]);
+        let long = rows(&"x\n".repeat(9));
+        assert_eq!(
+            (long.len(), long[5].as_str()),
+            (6, "... 5 more rows, y shows all")
+        );
     }
 }

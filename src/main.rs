@@ -236,31 +236,18 @@ fn short_image(image: &str) -> String {
     }
 }
 
-/// CPU quantity ("250m", "1", "0.5", "1234567n") -> millicores.
-fn parse_cpu(q: &str) -> Option<u64> {
-    let (num, per_milli) = if let Some(n) = q.strip_suffix('n') {
-        (n, 1e-6)
-    } else if let Some(n) = q.strip_suffix('u') {
-        (n, 1e-3)
-    } else if let Some(n) = q.strip_suffix('m') {
-        (n, 1.0)
-    } else {
-        (q, 1000.0)
-    };
-    num.parse::<f64>()
-        .ok()
-        .map(|v| (v * per_milli).round() as u64)
-}
-
-/// Memory quantity ("128Mi", "1G", "1048576") -> bytes.
-fn parse_mem(q: &str) -> Option<u64> {
-    const UNITS: [(&str, f64); 12] = [
+/// A Kubernetes quantity ("250m", "1.5", "128Mi", "1e3") as a plain number.
+fn quantity(q: &str) -> Option<f64> {
+    const UNITS: [(&str, f64); 15] = [
         ("Ki", 1024.0),
         ("Mi", 1048576.0),
         ("Gi", 1073741824.0),
         ("Ti", 1099511627776.0),
         ("Pi", 1125899906842624.0),
         ("Ei", 1152921504606846976.0),
+        ("n", 1e-9),
+        ("u", 1e-6),
+        ("m", 1e-3),
         ("k", 1e3),
         ("M", 1e6),
         ("G", 1e9),
@@ -268,11 +255,21 @@ fn parse_mem(q: &str) -> Option<u64> {
         ("P", 1e15),
         ("E", 1e18),
     ];
-    let (num, mult) = UNITS
+    let (num, unit) = UNITS
         .iter()
-        .find_map(|(suffix, m)| q.strip_suffix(suffix).map(|n| (n, *m)))
+        .find_map(|(suffix, unit)| q.strip_suffix(suffix).map(|n| (n, *unit)))
         .unwrap_or((q, 1.0));
-    num.parse::<f64>().ok().map(|v| (v * mult) as u64)
+    num.parse::<f64>().ok().map(|v| v * unit)
+}
+
+/// CPU quantity -> millicores.
+fn parse_cpu(q: &str) -> Option<u64> {
+    quantity(q).map(|cores| (cores * 1000.0).round() as u64)
+}
+
+/// Memory quantity -> bytes.
+fn parse_mem(q: &str) -> Option<u64> {
+    quantity(q).map(|bytes| bytes.round() as u64)
 }
 
 fn cpu_text(milli: Option<u64>) -> String {
@@ -321,21 +318,40 @@ fn mem_text(bytes: Option<u64>) -> String {
     }
 }
 
-/// Sum of one resource over all containers; None when no container sets it.
+/// What the pod as a whole asks for, or may use, of one resource: its containers and sidecars
+/// together, or more if an init container needs more while it runs. None when no container sets it.
+/// One container without a limit leaves the pod without one.
 fn sum_resource(pod: &Pod, limits: bool, key: &str, parse: fn(&str) -> Option<u64>) -> Option<u64> {
-    pod.spec
-        .iter()
-        .flat_map(|s| &s.containers)
-        .filter_map(|c| {
-            let r = c.resources.as_ref()?;
-            let map = if limits {
-                r.limits.as_ref()
-            } else {
-                r.requests.as_ref()
-            }?;
-            parse(&map.get(key)?.0)
-        })
-        .reduce(|a, b| a + b)
+    let spec = pod.spec.as_ref()?;
+    let amount = |c: &Container| {
+        let r = c.resources.as_ref()?;
+        let map = if limits { &r.limits } else { &r.requests }.as_ref()?;
+        parse(&map.get(key)?.0)
+    };
+    // an init container that restarts forever is a sidecar: it stays
+    let sidecar = |c: &Container| c.restart_policy.as_deref() == Some("Always");
+    let mut total: Option<u64> = None;
+    let mut unlimited = false;
+    let mut peak = 0; // while the init containers run, one by one, next to the sidecars so far
+    for c in spec.init_containers.iter().flatten() {
+        let own = amount(c);
+        if sidecar(c) {
+            unlimited |= own.is_none();
+            total = own.map(|n| n + total.unwrap_or(0)).or(total);
+        } else {
+            peak = peak.max(own.unwrap_or(0) + total.unwrap_or(0));
+        }
+    }
+    for own in spec.containers.iter().map(amount) {
+        unlimited |= own.is_none();
+        total = own.map(|n| n + total.unwrap_or(0)).or(total);
+    }
+    if limits && unlimited {
+        return None;
+    }
+    let total = (peak > 0).then_some(peak).max(total)?;
+    let overhead = spec.overhead.as_ref().and_then(|o| parse(&o.get(key)?.0));
+    Some(total + overhead.unwrap_or(0))
 }
 
 /// The pod-only columns of the list.
@@ -426,6 +442,38 @@ async fn answered<T>(
         Err(_) => {
             let why = format!("timed out: no answer in {}s", ANSWER_LIMIT.as_secs());
             Err(kube::Error::Service(why.into()))
+        }
+    }
+}
+
+/// List everything in pages, so that no single answer grows with the cluster: each page has the
+/// time limit to itself, and the API server never has to build one huge response.
+async fn list_all<T: Clone, F>(
+    params: &ListParams,
+    page: impl Fn(ListParams) -> F,
+) -> Result<Vec<T>, kube::Error>
+where
+    F: Future<Output = Result<kube::api::ObjectList<T>, kube::Error>>,
+{
+    let mut params = params.clone();
+    params.limit.get_or_insert(500);
+    let mut items = Vec::new();
+    loop {
+        match answered(page(params.clone())).await {
+            Ok(list) => {
+                items.extend(list.items);
+                match list.metadata.continue_.filter(|token| !token.is_empty()) {
+                    Some(token) => params.continue_token = Some(token),
+                    None => return Ok(items),
+                }
+            }
+            // the snapshot behind the pages is gone: once more, in one piece
+            Err(kube::Error::Api(e)) if e.code == 410 && params.continue_token.is_some() => {
+                items.clear();
+                params.continue_token = None;
+                params.limit = None;
+            }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -623,18 +671,29 @@ fn condition_rows(pod: &Pod) -> Vec<CondRow> {
         .collect()
 }
 
+/// When an event was last seen, and how often. A repeating one keeps both in its `series` when it
+/// was written through the newer events API.
+fn event_seen(e: &KubeEvent) -> (i64, i32) {
+    let series = e.series.as_ref();
+    let at = [
+        e.last_timestamp.as_ref().map(|t| t.0.as_second()),
+        series
+            .and_then(|s| s.last_observed_time.as_ref())
+            .map(|t| t.0.as_second()),
+        e.event_time.as_ref().map(|t| t.0.as_second()),
+    ];
+    let at = at.into_iter().flatten().max();
+    let count = e.count.max(series.and_then(|s| s.count)).unwrap_or(1);
+    (at.unwrap_or_else(|| created_secs(&e.metadata)), count)
+}
+
 /// One event as a table row, with its time to sort by.
 fn event_row(e: &KubeEvent) -> (i64, EventRow) {
-    let at = e
-        .last_timestamp
-        .as_ref()
-        .map(|t| t.0.as_second())
-        .or(e.event_time.as_ref().map(|t| t.0.as_second()))
-        .unwrap_or_else(|| created_secs(&e.metadata));
-    let count = e
-        .count
-        .filter(|c| *c > 1)
-        .map_or(String::new(), |c| format!(" (x{c})"));
+    let (at, count) = event_seen(e);
+    let count = match count {
+        ..=1 => String::new(),
+        n => format!(" (x{n})"),
+    };
     let row = EventRow {
         age: format!(
             "{}{count}",
@@ -650,12 +709,16 @@ fn event_row(e: &KubeEvent) -> (i64, EventRow) {
 /// Events about this pod from the namespace's event informer, newest first.
 fn pod_events(pod: &Pod, store: &Store<KubeEvent>) -> Vec<EventRow> {
     let (name, uid) = (pod.name_any(), pod.metadata.uid.as_deref());
+    // the kubelet knows a static pod by another UID, kept in this annotation
+    let static_uid = pod.annotations().get("kubernetes.io/config.mirror");
     let mut found: Vec<(i64, EventRow)> = store
         .state()
         .iter()
         .filter(|e| {
             e.involved_object.name.as_deref() == Some(&name)
-                && (uid.is_none() || e.involved_object.uid.as_deref() == uid)
+                && (uid.is_none()
+                    || e.involved_object.uid.as_deref() == uid
+                    || (static_uid.is_some() && e.involved_object.uid.as_ref() == static_uid))
         })
         .map(|e| event_row(e))
         .collect();
@@ -1452,12 +1515,13 @@ fn render_header(frame: &mut Frame, area: Rect, info: &HeaderInfo, crumbs: &[Str
     let version = info.version.get().map_or("…", String::as_str);
     let left = Line::from(vec![
         Span::styled(" KOLOMBO ", bold.bg(Color::Cyan).fg(Color::Black)),
-        Span::styled("  context ", label),
-        Span::styled(info.context.clone(), value),
+        // before the context: a long name must not push it off the screen
         Span::styled(
-            if readonly() { "  READ-ONLY " } else { "" },
+            if readonly() { " READ-ONLY " } else { "" },
             bold.bg(Color::Yellow).fg(Color::Black),
         ),
+        Span::styled("  context ", label),
+        Span::styled(info.context.clone(), value),
     ]);
     let right = Line::from(vec![
         Span::styled("k8s ", label),
@@ -2047,8 +2111,14 @@ async fn main() -> anyhow::Result<()> {
             Err(_) => debug(|| "server version: no answer in 10s".into()),
         }
     }
+    let in_namespace = namespace.is_some();
     if let Some(ns) = namespace {
         state.namespace = Some(ns);
+        if resource.is_none() {
+            let pods = resources::find(&resources::builtin(), "", "pods");
+            state.resource = pods.unwrap_or_default();
+            state.open = state::Level::Resource;
+        }
     }
     if let Some(query) = resource {
         debug(|| "discovering resource types".into());
@@ -2066,6 +2136,18 @@ async fn main() -> anyhow::Result<()> {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow::anyhow!("unknown resource type: {query}"))?;
+        match info.target() {
+            // both need something that only the running UI has
+            resources::Target::Apply | resources::Target::PortForwards => {
+                anyhow::bail!(
+                    "{0} cannot be opened at startup: type :{0} in the UI",
+                    info.name
+                )
+            }
+            // everywhere, not in the namespace of the last run
+            resources::Target::Issues if !in_namespace => state.namespace = None,
+            _ => {}
+        }
         state.open = match info.target() {
             resources::Target::Dashboard => state::Level::Dashboard,
             resources::Target::Namespaces => state::Level::Namespaces,
@@ -2340,8 +2422,14 @@ async fn connect(context: Option<&str>) -> anyhow::Result<Session> {
         // Ask for the server version in the background so an unreachable cluster can't block startup.
         let (version, client) = (info.version.clone(), client.clone());
         tasks.push(tokio::spawn(async move {
-            let v = client.apiserver_version().await.map(|i| i.git_version);
-            let _ = version.set(v.unwrap_or_else(|_| "unreachable".into()));
+            // the header shows "…" until there is an answer, however late the VPN comes up
+            loop {
+                if let Ok(info) = answered(client.apiserver_version()).await {
+                    let _ = version.set(info.git_version);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
+            }
         }));
     }
     // Informer: the watcher streams events, the reflector mirrors them into `store`.
@@ -2590,12 +2678,37 @@ fn open_shell(
     }
 }
 
-/// A yes/no popup.
-fn render_confirm(frame: &mut Frame, title: &str, question: String, note: &str, yes: bool) {
-    let area = frame
-        .area()
-        .centered(Constraint::Percentage(55), Constraint::Length(6));
-    frame.render_widget(Clear, area);
+/// `text` cut into rows of at most `width` terminal columns, at least one row. CJK letters and
+/// emoji take two columns each.
+fn cut_rows(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w > width && used > 0 {
+            rows.push(String::new());
+            used = 0;
+        }
+        rows.last_mut().unwrap().push(c);
+        used += w;
+    }
+    rows
+}
+
+/// A yes/no popup. The question is shown whole: its end is what tells two pods apart.
+fn render_confirm(
+    frame: &mut Frame,
+    title: &str,
+    question: String,
+    note: &str,
+    yes: bool,
+    border: Color,
+) {
+    let width = frame.area().width * 55 / 100;
+    let mut text: Vec<Line> = cut_rows(&question, width.saturating_sub(2).max(1) as usize)
+        .into_iter()
+        .map(Line::from)
+        .collect();
     let button = |label: &str, focused: bool| {
         let style = if focused {
             Style::new().add_modifier(Modifier::REVERSED)
@@ -2604,23 +2717,25 @@ fn render_confirm(frame: &mut Frame, title: &str, question: String, note: &str, 
         };
         Span::styled(format!(" {label} "), style)
     };
-    let text = vec![
-        Line::from(question),
-        Line::from(Span::styled(
-            note.to_string(),
-            Style::new().fg(crate::theme::DIM),
-        )),
-        Line::raw(""),
-        Line::from(vec![
-            button("Yes", yes),
-            Span::raw("   "),
-            button("No", !yes),
-        ]),
-    ];
+    text.push(Line::styled(
+        note.to_string(),
+        Style::new().fg(crate::theme::DIM),
+    ));
+    if !note.is_empty() {
+        text.push(Line::raw(""));
+    }
+    text.push(Line::from(vec![
+        button("Yes", yes),
+        Span::raw("   "),
+        button("No", !yes),
+    ]));
+    let height = Constraint::Length(text.len() as u16 + 2);
+    let area = frame.area().centered(Constraint::Length(width), height);
+    frame.render_widget(Clear, area);
     frame.render_widget(
         Paragraph::new(text).centered().block(
             Block::bordered()
-                .border_style(Style::new().fg(Color::Yellow))
+                .border_style(Style::new().fg(border))
                 .title(title.to_string()),
         ),
         area,
@@ -2659,40 +2774,17 @@ fn render_modal(
             let block = Block::bordered().title(format!(" Debug {pod} "));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
-        Modal::Delete { names, kind, yes } => {
-            let area = frame
-                .area()
-                .centered(Constraint::Percentage(50), Constraint::Length(5));
-            frame.render_widget(Clear, area);
-            let button = |label: &str, focused: bool| {
-                let style = if focused {
-                    Style::new().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::new()
-                };
-                Span::styled(format!(" {label} "), style)
-            };
-            let text = vec![
-                Line::from(match names.as_slice() {
-                    [name] => format!("Delete {kind} \"{name}\"?"),
-                    _ => format!("Delete {} {kind}?", names.len()),
-                }),
-                Line::raw(""),
-                Line::from(vec![
-                    button("Yes", *yes),
-                    Span::raw("   "),
-                    button("No", !*yes),
-                ]),
-            ];
-            frame.render_widget(
-                Paragraph::new(text).centered().block(
-                    Block::bordered()
-                        .border_style(Style::new().fg(Color::Red))
-                        .title(" Delete (y/n, Enter) "),
-                ),
-                area,
-            );
-        }
+        Modal::Delete { names, kind, yes } => render_confirm(
+            frame,
+            " Delete (y/n, Enter) ",
+            match names.as_slice() {
+                [name] => format!("Delete {kind} \"{name}\"?"),
+                _ => format!("Delete {} {kind}?", names.len()),
+            },
+            "",
+            *yes,
+            Color::Red,
+        ),
         Modal::Help(hints) => {
             let area = frame.area().centered(
                 Constraint::Length(40),
@@ -2948,23 +3040,29 @@ fn render_modal(
             frame.set_cursor_position((input.x + 2 + query.chars().count() as u16, input.y));
         }
         Modal::Scale { key, kind, input } => {
+            // whole, however long the name is
+            let mut lines: Vec<Line> = cut_rows(&format!("Scale {kind} \"{key}\""), 44)
+                .into_iter()
+                .map(Line::from)
+                .collect();
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled("replicas: ", Style::new().fg(crate::theme::DIM)),
+                Span::raw(input.as_str()),
+            ]));
+            let rows = lines.len() as u16;
             let area = frame
                 .area()
-                .centered(Constraint::Length(46), Constraint::Length(5));
+                .centered(Constraint::Length(46), Constraint::Length(rows + 2));
             frame.render_widget(Clear, area);
-            let lines = vec![
-                Line::from(format!("Scale {kind} \"{key}\"")),
-                Line::raw(""),
-                Line::from(vec![
-                    Span::styled("replicas: ", Style::new().fg(crate::theme::DIM)),
-                    Span::raw(input.as_str()),
-                ]),
-            ];
             frame.render_widget(
                 Paragraph::new(lines).block(Block::bordered().title(" Scale (↑↓ ±1, Enter, Esc) ")),
                 area,
             );
-            frame.set_cursor_position((area.x + 1 + 10 + input.chars().count() as u16, area.y + 3));
+            frame.set_cursor_position((
+                area.x + 1 + 10 + input.chars().count() as u16,
+                area.y + rows,
+            ));
         }
         Modal::Quit { forwards, ops } => {
             let mut text = Vec::new();
@@ -3036,6 +3134,7 @@ fn render_modal(
             format!("Sync Application \"{key}\"?"),
             "applies the target revision to the cluster",
             *yes,
+            Color::Yellow,
         ),
         Modal::Notice(text) => {
             let text = sanitize::clean(&tidy_error(text));
@@ -3100,6 +3199,7 @@ fn render_modal(
                 "server-side apply, as previewed"
             },
             *yes,
+            Color::Yellow,
         ),
         Modal::HelmRollback {
             namespace,
@@ -3114,6 +3214,7 @@ fn render_modal(
             )),
             "runs `helm rollback`, hooks included",
             *yes,
+            Color::Yellow,
         ),
         Modal::Rollback { of, to, yes } => render_confirm(
             frame,
@@ -3124,6 +3225,7 @@ fn render_modal(
             ),
             &format!("images: {}", to.images),
             *yes,
+            Color::Yellow,
         ),
         Modal::Trigger { key, yes } => render_confirm(
             frame,
@@ -3131,6 +3233,7 @@ fn render_modal(
             format!("Run CronJob \"{key}\" now?"),
             "creates a Job from its template",
             *yes,
+            Color::Yellow,
         ),
         Modal::Contexts {
             query,
@@ -3194,9 +3297,34 @@ async fn delete_obj<K: Kind>(api: &Api<K>, name: &str) -> String {
     }
 }
 
+/// Replace an object with what was written, as it was written: a field the server does not know is
+/// an error, where it would be dropped without a word by default.
+async fn replace_strictly<K: Kind>(
+    api: &Api<K>,
+    name: &str,
+    obj: &k8s_openapi::serde_json::Value,
+) -> anyhow::Result<()> {
+    let body = k8s_openapi::serde_json::to_vec(obj)?;
+    let request = kube::core::Request::new(api.resource_url());
+    let mut request = request.replace(name, &PostParams::default(), body)?;
+    // PostParams has no such option
+    let url = request.uri().to_string();
+    let url = url.trim_end_matches(['?', '&']);
+    let sep = if url.contains('?') { "&" } else { "?" };
+    *request.uri_mut() = format!("{url}{sep}fieldValidation=Strict").parse()?;
+    let client = api.clone().into_client();
+    client.request::<DynamicObject>(request).await?;
+    Ok(())
+}
+
 /// Save the edit kept in `file`; the file goes only once the cluster has it.
-async fn replace_obj<K: Kind>(api: &Api<K>, name: &str, obj: &K, file: &Path) -> String {
-    match api.replace(name, &PostParams::default(), obj).await {
+async fn replace_obj<K: Kind>(
+    api: &Api<K>,
+    name: &str,
+    obj: &k8s_openapi::serde_json::Value,
+    file: &Path,
+) -> String {
+    match replace_strictly(api, name, obj).await {
         Ok(_) => {
             let _ = std::fs::remove_file(file);
             format!("{name} updated")
@@ -3359,7 +3487,7 @@ fn copy(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> anyhow::Resul
 fn edit_obj<K: Kind>(
     terminal: &mut DefaultTerminal,
     obj: &K,
-) -> anyhow::Result<Option<(String, K, PathBuf)>> {
+) -> anyhow::Result<Option<(String, k8s_openapi::serde_json::Value, PathBuf)>> {
     let name = obj.name_any();
     let mut copy = obj.clone();
     copy.meta_mut().managed_fields = None; // noise, kubectl hides it too
@@ -3401,7 +3529,12 @@ fn edit_obj<K: Kind>(
         }
     };
     let failed = (!status.success()).then(|| format!("editor exited with {status}"));
-    Ok(edited(&path, &before, failed)?.map(|obj| (name, obj, path)))
+    // not as an object of ours: that would drop a mistyped field before the server can refuse it
+    let Some(after) = edited::<serde_yaml_ng::Value>(&path, &before, failed)? else {
+        return Ok(None);
+    };
+    let obj = apply::plain(after).map_err(|e| anyhow::anyhow!("{KEPT}{}: {e}", path.display()))?;
+    Ok(Some((name, obj, path)))
 }
 
 /// What the editor left behind. An unchanged file is removed, a changed one stays on disk.
@@ -3563,6 +3696,15 @@ struct PodFilter {
     crumbs: Vec<String>,
     fields: Option<String>, // e.g. spec.nodeName=n1
     labels: Option<String>, // e.g. app=web
+}
+
+impl PodFilter {
+    /// The pods of a node are of every namespace; those of a workload are of its own, so picking
+    /// another one means all its pods.
+    fn any_namespace(&self) -> bool {
+        let fields = self.fields.as_deref().unwrap_or_default();
+        self.labels.is_none() && fields.starts_with("spec.nodeName=")
+    }
 }
 
 /// Which column set `render_list` draws; pods and nodes also carry live usage.
@@ -3775,7 +3917,7 @@ fn render_list(
                         Cell::from(nc.roles.clone()),
                         Cell::from(gauge(u.map(|u| u.cpu), nc.cpu_alloc, cpu_text)),
                         Cell::from(gauge(u.map(|u| u.mem), nc.mem_alloc, mem_text)),
-                        Cell::from(gauge(Some(nc.pods as u64), nc.pods_alloc, count_text)),
+                        Cell::from(gauge(nc.pods.map(|p| p as u64), nc.pods_alloc, count_text)),
                         Cell::from(nc.version.clone()),
                         Cell::from(nc.ip.clone()),
                         Cell::from(nc.os.clone()),
@@ -4131,10 +4273,17 @@ impl<'a> App<'a> {
                     let list = Listing::view(Some(pods), self.state.sort.resource);
                     self.stack.push(list);
                 }
+                resources::Target::Helm => {
+                    let ns = self.state.namespace.as_deref();
+                    let helm = helm::HelmView::open(rt, client, ns);
+                    self.stack.push(View::Helm(helm));
+                }
+                resources::Target::Issues => {
+                    let issues = issues::Issues::open(rt, client, self.state.namespace.clone());
+                    self.stack.push(View::Issues(Box::new(issues)));
+                }
                 resources::Target::Namespaces
                 | resources::Target::Dashboard
-                | resources::Target::Helm
-                | resources::Target::Issues
                 | resources::Target::Apply
                 | resources::Target::PortForwards => {}
                 resources::Target::Generic => {
@@ -4263,6 +4412,7 @@ impl<'a> App<'a> {
         let namespace = match views::level(&self.stack) {
             View::Generic(g) => g.scope.clone(),
             View::Listing(l) => l.pods.as_ref().and_then(|p| p.scope.clone()),
+            View::Issues(i) => i.scope.clone(),
             _ => None,
         };
         match apply::ApplyView::open(self.rt, self.client, path.trim(), namespace) {
@@ -4318,8 +4468,12 @@ impl<'a> App<'a> {
             View::Listing(l) => l.pods.as_ref().map(|p| p.scope.clone()),
             _ => None,
         };
-        let dashboard = self.stack.iter().any(|v| matches!(v, View::Dashboard(_)));
-        let scope = listed_scope.clone().unwrap_or_else(|| match dashboard {
+        // these hide the namespace list, so its highlight means nothing to the user
+        let covered = self
+            .stack
+            .iter()
+            .any(|v| matches!(v, View::Dashboard(_) | View::Helm(_)));
+        let scope = listed_scope.clone().unwrap_or_else(|| match covered {
             true => self.state.namespace.clone(),
             false => highlighted,
         });
@@ -4482,7 +4636,8 @@ impl<'a> App<'a> {
         if self.message.contains(KEPT) {
             self.notices.push(std::mem::take(&mut self.message)); // too long to read on the status line
         }
-        if self.modal.is_none() {
+        // while text is typed, the next Enter or Esc would close it unread
+        if self.modal.is_none() && !self.typing_anywhere() {
             self.modal = self.notices.pop().map(Modal::Notice);
         }
         // Busy status wins over the last message; tick moves every 120ms.
@@ -5338,6 +5493,9 @@ impl<'a> App<'a> {
                             if let Some(scope) = target.filter(|t| *t != current) {
                                 // the same list in the new namespace; what is below it stays
                                 let info = views::generic(&self.stack).map(|g| g.info.clone());
+                                let filter =
+                                    views::pods(&self.stack).and_then(|p| p.filter.clone());
+                                let filter = filter.filter(PodFilter::any_namespace);
                                 let below = self.stack.len() - 1;
                                 views::truncate(&mut self.stack, self.activity, below);
                                 let view = match info {
@@ -5355,7 +5513,7 @@ impl<'a> App<'a> {
                                     }
                                     None => {
                                         let pods =
-                                            open_pods(client, rt, tx, self.activity, scope, None);
+                                            open_pods(client, rt, tx, self.activity, scope, filter);
                                         Listing::view(Some(pods), self.state.sort.resource)
                                     }
                                 };
@@ -5763,9 +5921,19 @@ impl<'a> App<'a> {
                 }
                 Some(generic_view::Action::Open { targets, path }) => {
                     let types = resource_types.get();
-                    let found = targets
-                        .into_iter()
-                        .find_map(|t| Some((resources::find(&types, t.group, t.plural)?, t.keep)));
+                    let found = targets.iter().find_map(|t| {
+                        let info = resources::find(&types, t.group, t.plural)?;
+                        Some((info, t.keep.clone()))
+                    });
+                    if let Some((info, _)) = &found {
+                        let served = |t: &net_panes::Target| {
+                            resources::find(&types, t.group, t.plural).is_some()
+                        };
+                        let more = net_panes::other_routes(&targets, &info.name, served);
+                        if !more.is_empty() {
+                            self.message = format!("may also have routes in {}", more.join(", "));
+                        }
+                    }
                     match found {
                         Some((info, keep)) => {
                             let mut view = open_generic(client, rt, tx, self.activity, info, None, self.state.sort.resource);
@@ -5987,6 +6155,10 @@ impl<'a> App<'a> {
         let Some(View::Listing(level)) = self.stack.last_mut() else {
             return None;
         };
+        // Ctrl+e must not be taken for e
+        if ctrl && !level.typing && matches!(key.code, KeyCode::Char(c) if !"dansf".contains(c)) {
+            return None;
+        }
         let list = &mut level.list;
         if level.cview.is_some() {
             match key.code {
@@ -6667,7 +6839,7 @@ mod tests {
                 os: "Ubuntu 24.04".into(),
                 cpu_alloc: Some(4000),
                 mem_alloc: Some(8 << 30),
-                pods: 55,
+                pods: Some(55),
                 pods_alloc: Some(110),
             }),
         };
@@ -6914,7 +7086,7 @@ mod tests {
             os: "Ubuntu".into(),
             cpu_alloc: None,
             mem_alloc: None,
-            pods: 0,
+            pods: Some(0),
             pods_alloc: None,
         });
         for q in ["control", "0.0.5"] {
@@ -7217,5 +7389,145 @@ mod tests {
         assert!(too_small(Rect::new(0, 0, 79, 40)));
         assert!(too_small(Rect::new(0, 0, 120, 19)));
         assert!(!too_small(Rect::new(0, 0, 80, 20)));
+    }
+
+    #[tokio::test]
+    async fn a_long_list_is_read_in_pages() {
+        let page = |name: &str, more: &str| {
+            let body = format!(
+                r#"{{"apiVersion": "v1", "kind": "PodList", "metadata": {{"continue": "{more}"}}, "items": [{{"metadata": {{"name": "{name}"}}}}]}}"#
+            );
+            Some((200, body))
+        };
+        let names = async |client: Client| {
+            let api = Api::<Pod>::all(client);
+            let page = |p: ListParams| {
+                let api = api.clone();
+                async move { api.list(&p).await }
+            };
+            let found = list_all(&ListParams::default(), page).await.unwrap();
+            found.iter().map(|p| p.name_any()).collect::<Vec<_>>()
+        };
+        let whole = crate::fake::client(move |uri| {
+            assert!(uri.contains("limit=500"), "{uri}");
+            match uri.contains("continue=next") {
+                false => page("a", "next"),
+                true => page("b", ""),
+            }
+        });
+        assert_eq!(names(whole).await, ["a", "b"]);
+        let expired = crate::fake::client(move |uri| match uri {
+            u if u.contains("continue=") => Some(crate::fake::status(410, "too old")),
+            u if u.contains("limit=") => page("a", "next"),
+            _ => page("all", ""),
+        });
+        assert_eq!(names(expired).await, ["all"]);
+    }
+
+    #[test]
+    fn quantities_have_every_suffix() {
+        assert_eq!(
+            (parse_mem("512m"), parse_mem("128974848000m")),
+            (Some(1), Some(128974848))
+        );
+        assert_eq!(
+            (parse_cpu("2k"), parse_cpu("1234567n")),
+            (Some(2_000_000), Some(1))
+        );
+        assert_eq!(
+            (parse_mem("1e3"), parse_mem("1.5Gi")),
+            (Some(1000), Some(1610612736))
+        );
+        assert_eq!((parse_cpu("x"), parse_mem("Mi")), (None, None));
+    }
+
+    #[test]
+    fn a_pod_adds_up_the_way_the_scheduler_counts() {
+        let cpu = |spec: &str, limits| {
+            let pod: Pod = serde_yaml_ng::from_str(&format!("{{spec: {spec}}}")).unwrap();
+            sum_resource(&pod, limits, "cpu", parse_cpu)
+        };
+        let sidecar = "{name: s, restartPolicy: Always, resources: {requests: {cpu: 100m}, limits: {cpu: 100m}}}";
+        let app = "{name: a, resources: {requests: {cpu: 200m}, limits: {cpu: 500m}}}";
+        let pod =
+            format!("{{initContainers: [{sidecar}], containers: [{app}], overhead: {{cpu: 10m}}}}");
+        assert_eq!((cpu(&pod, false), cpu(&pod, true)), (Some(310), Some(610)));
+        let init = "{name: i, resources: {requests: {cpu: 1}}}";
+        let pod = format!("{{initContainers: [{sidecar}, {init}], containers: [{app}]}}");
+        assert_eq!(
+            cpu(&pod, false),
+            Some(1100),
+            "the init container needs the most"
+        );
+        let pod = format!("{{initContainers: [{sidecar}], containers: [{app}, {{name: b}}]}}");
+        assert_eq!((cpu(&pod, false), cpu(&pod, true)), (Some(300), None));
+        assert_eq!(cpu("{containers: [{name: b}]}", false), None);
+    }
+
+    #[test]
+    fn repeats_and_static_pods_keep_their_events() {
+        let event = |yaml: &str| serde_yaml_ng::from_str::<KubeEvent>(yaml).unwrap();
+        let series = r#"{metadata: {name: e, namespace: n}, involvedObject: {name: api, uid: hash}, eventTime: "2026-01-01T00:00:00.000000Z", series: {count: 7, lastObservedTime: "2026-01-01T01:00:00.000000Z"}}"#;
+        assert_eq!(event_seen(&event(series)), (1767229200, 7));
+        let old = r#"{metadata: {name: e}, involvedObject: {}, lastTimestamp: "2026-01-01T00:00:00Z", count: 3}"#;
+        assert_eq!(event_seen(&event(old)), (1767225600, 3));
+
+        let (store, mut writer) = reflector::store();
+        writer.apply_watcher_event(&watcher::Event::Init);
+        writer.apply_watcher_event(&watcher::Event::InitApply(event(series)));
+        writer.apply_watcher_event(&watcher::Event::InitDone);
+        let pod = |extra: &str| -> Pod {
+            serde_yaml_ng::from_str(&format!("{{metadata: {{name: api, uid: real{extra}}}}}"))
+                .unwrap()
+        };
+        assert!(pod_events(&pod(""), &store).is_empty());
+        let mirror = pod(", annotations: {kubernetes.io/config.mirror: hash}");
+        assert_eq!(pod_events(&mirror, &store).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_edit_reaches_the_server_as_it_was_written() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let client = crate::fake::recording(move |method, uri, body| {
+            seen.lock().unwrap().push(format!("{method} {uri} {body}"));
+            Some(crate::fake::status(
+                400,
+                "strict decoding error: unknown field",
+            ))
+        });
+        let file = std::env::temp_dir().join(format!("kolombo-strict-{}", std::process::id()));
+        std::fs::write(
+            &file,
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: p, lables: {a: b}}\nspec: {nodeNmae: x}",
+        )
+        .unwrap();
+        let after = edited::<serde_yaml_ng::Value>(&file, "", None).unwrap();
+        let obj = apply::plain(after.unwrap()).unwrap();
+        let api: Api<Pod> = Api::namespaced(client, "n");
+        let said = replace_obj(&api, "p", &obj, &file).await;
+        assert!(
+            said.contains("strict decoding error") && file.exists(),
+            "{said}"
+        );
+        std::fs::remove_file(&file).unwrap();
+        let sent = sent.lock().unwrap();
+        let request = "PUT /api/v1/namespaces/n/pods/p?fieldValidation=Strict ";
+        assert!(sent[0].starts_with(request), "{sent:?}");
+        assert!(
+            sent[0].contains("nodeNmae") && sent[0].contains("lables"),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn rows_are_cut_by_the_columns_they_take() {
+        assert_eq!(cut_rows("abcde", 2), ["ab", "cd", "e"]);
+        assert_eq!(cut_rows("日本語", 4), ["日本", "語"]);
+        assert_eq!(cut_rows("a日本", 2), ["a", "日", "本"]);
+        assert_eq!(
+            (cut_rows("", 3), cut_rows("日", 1)),
+            (vec!["".into()], vec!["日".into()])
+        );
     }
 }
