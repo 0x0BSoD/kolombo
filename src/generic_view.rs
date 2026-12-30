@@ -684,6 +684,10 @@ impl GenericView {
             }
             return None;
         }
+        // Ctrl+u must not be taken for u, which uncordons
+        if ctrl && !self.typing && matches!(key.code, KeyCode::Char(c) if !"danf".contains(c)) {
+            return None;
+        }
         let node = nodes::is_nodes(&self.info);
         if let Some(k) = self.viewing.clone() {
             if let Some(events) = &mut self.events {

@@ -6049,6 +6049,10 @@ impl<'a> App<'a> {
         let Some(View::Listing(level)) = self.stack.last_mut() else {
             return None;
         };
+        // Ctrl+e must not be taken for e
+        if ctrl && !level.typing && matches!(key.code, KeyCode::Char(c) if !"dansf".contains(c)) {
+            return None;
+        }
         let list = &mut level.list;
         if level.cview.is_some() {
             match key.code {

@@ -1099,3 +1099,17 @@ fn a_delete_is_sent_after_yes_and_takes_the_dependents() {
         );
     });
 }
+
+#[test]
+fn ctrl_with_a_letter_is_not_that_letter() {
+    with_app(false, |h| {
+        h.row("apps");
+        assert!(h.ctrl('e').is_none(), "no editor");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        h.key(KeyCode::Char('f'));
+        h.row("worker-1");
+        assert!(h.ctrl('u').is_none());
+        assert_eq!(h.app.activity.ops_started, 0, "nothing is uncordoned");
+    });
+}
