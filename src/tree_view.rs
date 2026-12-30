@@ -366,7 +366,19 @@ fn sync_color(sync: &str) -> Color {
     }
 }
 
+/// Whether the Application deploys to the cluster it lives in, the only one we can look into.
+fn deploys_here(app: &DynamicObject) -> bool {
+    let dest = &app.data["spec"]["destination"];
+    let server = dest["server"].as_str().unwrap_or_default();
+    server.trim_end_matches('/') == "https://kubernetes.default.svc" || dest["name"] == "in-cluster"
+}
+
+/// The namespaces to look into; none for an app of another cluster, where the same names would
+/// find unrelated objects of this one.
 pub fn argo_namespaces(app: &DynamicObject) -> BTreeSet<String> {
+    if !deploys_here(app) {
+        return BTreeSet::new();
+    }
     let mut set: BTreeSet<String> = app.data["status"]["resources"]
         .as_array()
         .into_iter()
@@ -423,31 +435,33 @@ pub fn argo_tree(app: &DynamicObject, w: &World) -> Tree {
     root.note_color = sync_color(&sync);
     root.children = kids;
     let rev = text(&st["sync"]["revision"]);
-    Tree {
-        header: vec![
-            ("Project".into(), text(&spec["project"])),
-            (
-                "Destination".into(),
-                format!(
-                    "{} / {default_ns}",
-                    if dest["name"].is_string() {
-                        text(&dest["name"])
-                    } else {
-                        text(&dest["server"])
-                    }
-                ),
-            ),
-            (
-                "Revision".into(),
-                if rev.len() >= 40 {
-                    rev[..7].to_string()
+    let mut header = vec![
+        ("Project".into(), text(&spec["project"])),
+        (
+            "Destination".into(),
+            format!(
+                "{} / {default_ns}",
+                if dest["name"].is_string() {
+                    text(&dest["name"])
                 } else {
-                    rev
-                },
+                    text(&dest["server"])
+                }
             ),
-        ],
-        root,
+        ),
+        (
+            "Revision".into(),
+            if rev.len() >= 40 {
+                rev[..7].to_string()
+            } else {
+                rev
+            },
+        ),
+    ];
+    if !deploys_here(app) {
+        let why = "ReplicaSets and pods: they are in another cluster";
+        header.push(("Not shown".into(), why.into()));
     }
+    Tree { header, root }
 }
 
 /// Each document of a manifest, None for one that is not valid YAML. They are parsed one by one:
@@ -1062,5 +1076,24 @@ mod tests {
         let mut own = node("Job", "self", "web", "", String::new());
         grow(&mut own, &idx);
         assert!(own.children.is_empty());
+    }
+
+    #[test]
+    fn an_app_of_another_cluster_is_not_filled_in_from_this_one() {
+        let app = |destination: &str| -> DynamicObject {
+            obj(&format!(
+                r#"{{"apiVersion": "argoproj.io/v1alpha1", "kind": "Application", "metadata": {{"name": "web"}}, "spec": {{"destination": {destination}}}, "status": {{"resources": [{{"kind": "Deployment", "name": "web", "namespace": "web"}}]}}}}"#
+            ))
+        };
+        let remote = app(r#"{"server": "https://10.0.0.1:6443", "namespace": "web"}"#);
+        assert!(argo_namespaces(&remote).is_empty());
+        let tree = argo_tree(&remote, &World::default());
+        assert_eq!(tree.root.children.len(), 1, "its own resources stay");
+        assert!(tree.header.iter().any(|(k, _)| k == "Not shown"));
+        let here = app(r#"{"name": "in-cluster", "namespace": "web"}"#);
+        assert_eq!(argo_namespaces(&here).len(), 1);
+        let tree = argo_tree(&here, &world());
+        assert!(tree.header.iter().all(|(k, _)| k != "Not shown"));
+        assert_eq!(tree.root.children[0].children.len(), 1);
     }
 }
