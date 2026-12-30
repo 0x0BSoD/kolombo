@@ -231,6 +231,14 @@ async fn probe(client: &Client) -> Probe {
         out.push(issues());
         out.push(apply());
     }
+    if !listed && !out.is_empty() {
+        // half an answer: `:po`, `:ns` and `:no` must work all the same
+        for r in builtin() {
+            if find(&out, &r.group, &r.name).is_none() {
+                out.push(r);
+            }
+        }
+    }
     Probe {
         types: out,
         listed,
@@ -296,10 +304,14 @@ impl Catalog {
         due
     }
 
-    /// Discover until there is an answer.
+    /// Discover until there is a whole answer; half of one is used meanwhile.
     pub async fn discover_first(&self, client: &Client) {
         let mut wait = Duration::from_secs(5);
-        while !self.store(discover(client).await) {
+        loop {
+            let probe = probe(client).await;
+            if self.store(probe.types) && probe.listed {
+                break;
+            }
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(REFRESH_AFTER);
         }
@@ -486,5 +498,29 @@ mod tests {
         assert_eq!(version("httproutes"), "v1");
         assert_eq!(version("tcproutes"), "v1alpha2");
         assert_eq!(types.iter().filter(|r| r.name == "httproutes").count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_a_first_answer_keeps_the_builtin_types_and_is_asked_again() {
+        let half =
+            crate::fake::client(|uri| Some(served(uri, crate::fake::status(500, "try again"))));
+        let types = discover(&half).await;
+        assert!(
+            find(&types, "", "nodes").is_some() && find(&types, "gw.io", "tcproutes").is_some()
+        );
+        assert!(find(&types, "", "secrets").is_none());
+
+        let mut asked = 0;
+        let client = crate::fake::client(move |uri| {
+            asked += usize::from(uri == "/api/v1");
+            let core = match asked {
+                0 | 1 => crate::fake::status(500, "try again"),
+                _ => (200, CORE.into()),
+            };
+            Some(served(uri, core))
+        });
+        let catalog = Catalog::default();
+        catalog.discover_first(&client).await;
+        assert!(find(&catalog.get(), "", "secrets").is_some());
     }
 }
