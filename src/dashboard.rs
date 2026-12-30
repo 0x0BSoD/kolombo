@@ -3,8 +3,8 @@
 
 use crate::sanitize::clean;
 use crate::{
-    HeaderInfo, Usage, cpu_text, created_secs, format_age, mem_text, nodes, parse_cpu, parse_mem,
-    status_color, sum_resource,
+    HeaderInfo, Usage, cpu_text, format_age, mem_text, nodes, parse_cpu, parse_mem, status_color,
+    sum_resource,
 };
 use futures::join;
 use k8s_openapi::{
@@ -182,13 +182,9 @@ fn summarize(raw: &Raw, errors: Vec<String>) -> Snapshot {
     let mut events: Vec<Ev> = raw
         .events
         .iter()
-        .map(|e| Ev {
-            at: e
-                .last_timestamp
-                .as_ref()
-                .map(|t| t.0.as_second())
-                .or(e.event_time.as_ref().map(|t| t.0.as_second()))
-                .unwrap_or_else(|| created_secs(&e.metadata)),
+        .map(|e| (e, crate::event_seen(e)))
+        .map(|(e, (at, count))| Ev {
+            at,
             id: format!(
                 "{}/{}",
                 e.metadata.namespace.as_deref().unwrap_or_default(),
@@ -200,7 +196,7 @@ fn summarize(raw: &Raw, errors: Vec<String>) -> Snapshot {
             obj_kind: clean(e.involved_object.kind.as_deref().unwrap_or_default()),
             obj_name: clean(e.involved_object.name.as_deref().unwrap_or_default()),
             message: clean(&e.message.clone().unwrap_or_default().replace('\n', " ")),
-            count: e.count.unwrap_or(1),
+            count,
         })
         .collect();
     events.sort_by_key(|e| std::cmp::Reverse(e.at));

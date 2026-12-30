@@ -670,18 +670,29 @@ fn condition_rows(pod: &Pod) -> Vec<CondRow> {
         .collect()
 }
 
+/// When an event was last seen, and how often. A repeating one keeps both in its `series` when it
+/// was written through the newer events API.
+fn event_seen(e: &KubeEvent) -> (i64, i32) {
+    let series = e.series.as_ref();
+    let at = [
+        e.last_timestamp.as_ref().map(|t| t.0.as_second()),
+        series
+            .and_then(|s| s.last_observed_time.as_ref())
+            .map(|t| t.0.as_second()),
+        e.event_time.as_ref().map(|t| t.0.as_second()),
+    ];
+    let at = at.into_iter().flatten().max();
+    let count = e.count.max(series.and_then(|s| s.count)).unwrap_or(1);
+    (at.unwrap_or_else(|| created_secs(&e.metadata)), count)
+}
+
 /// One event as a table row, with its time to sort by.
 fn event_row(e: &KubeEvent) -> (i64, EventRow) {
-    let at = e
-        .last_timestamp
-        .as_ref()
-        .map(|t| t.0.as_second())
-        .or(e.event_time.as_ref().map(|t| t.0.as_second()))
-        .unwrap_or_else(|| created_secs(&e.metadata));
-    let count = e
-        .count
-        .filter(|c| *c > 1)
-        .map_or(String::new(), |c| format!(" (x{c})"));
+    let (at, count) = event_seen(e);
+    let count = match count {
+        ..=1 => String::new(),
+        n => format!(" (x{n})"),
+    };
     let row = EventRow {
         age: format!(
             "{}{count}",
@@ -697,12 +708,16 @@ fn event_row(e: &KubeEvent) -> (i64, EventRow) {
 /// Events about this pod from the namespace's event informer, newest first.
 fn pod_events(pod: &Pod, store: &Store<KubeEvent>) -> Vec<EventRow> {
     let (name, uid) = (pod.name_any(), pod.metadata.uid.as_deref());
+    // the kubelet knows a static pod by another UID, kept in this annotation
+    let static_uid = pod.annotations().get("kubernetes.io/config.mirror");
     let mut found: Vec<(i64, EventRow)> = store
         .state()
         .iter()
         .filter(|e| {
             e.involved_object.name.as_deref() == Some(&name)
-                && (uid.is_none() || e.involved_object.uid.as_deref() == uid)
+                && (uid.is_none()
+                    || e.involved_object.uid.as_deref() == uid
+                    || (static_uid.is_some() && e.involved_object.uid.as_ref() == static_uid))
         })
         .map(|e| event_row(e))
         .collect();
@@ -7337,5 +7352,26 @@ mod tests {
         let pod = format!("{{initContainers: [{sidecar}], containers: [{app}, {{name: b}}]}}");
         assert_eq!((cpu(&pod, false), cpu(&pod, true)), (Some(300), None));
         assert_eq!(cpu("{containers: [{name: b}]}", false), None);
+    }
+
+    #[test]
+    fn repeats_and_static_pods_keep_their_events() {
+        let event = |yaml: &str| serde_yaml_ng::from_str::<KubeEvent>(yaml).unwrap();
+        let series = r#"{metadata: {name: e, namespace: n}, involvedObject: {name: api, uid: hash}, eventTime: "2026-01-01T00:00:00.000000Z", series: {count: 7, lastObservedTime: "2026-01-01T01:00:00.000000Z"}}"#;
+        assert_eq!(event_seen(&event(series)), (1767229200, 7));
+        let old = r#"{metadata: {name: e}, involvedObject: {}, lastTimestamp: "2026-01-01T00:00:00Z", count: 3}"#;
+        assert_eq!(event_seen(&event(old)), (1767225600, 3));
+
+        let (store, mut writer) = reflector::store();
+        writer.apply_watcher_event(&watcher::Event::Init);
+        writer.apply_watcher_event(&watcher::Event::InitApply(event(series)));
+        writer.apply_watcher_event(&watcher::Event::InitDone);
+        let pod = |extra: &str| -> Pod {
+            serde_yaml_ng::from_str(&format!("{{metadata: {{name: api, uid: real{extra}}}}}"))
+                .unwrap()
+        };
+        assert!(pod_events(&pod(""), &store).is_empty());
+        let mirror = pod(", annotations: {kubernetes.io/config.mirror: hash}");
+        assert_eq!(pod_events(&mirror, &store).len(), 1);
     }
 }
