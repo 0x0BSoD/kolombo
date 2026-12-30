@@ -228,7 +228,10 @@ fn short_image(image: &str) -> String {
         _ => image,
     };
     match image.split_once("@sha256:") {
-        Some((name, digest)) => format!("{name}@sha256:{}", &digest[..digest.len().min(7)]),
+        Some((name, digest)) => {
+            let short: String = digest.chars().take(7).collect();
+            format!("{name}@sha256:{short}")
+        }
         None => image.to_string(),
     }
 }
@@ -6510,6 +6513,14 @@ mod tests {
         assert!(container_view::build(&pod, "nope", false).is_none());
         assert_eq!(d.yaml["name"].as_str(), Some("app"));
         d.assert_basics();
+    }
+
+    #[test]
+    fn digests_are_cut_short_whatever_they_hold() {
+        let long = short_image("ghcr.io/a/b@sha256:0123456789abcdef");
+        assert_eq!(long, "a/b@sha256:0123456");
+        assert_eq!(short_image("a@sha256:éééééééééé"), "a@sha256:ééééééé");
+        assert_eq!(short_image("a@sha256:01"), "a@sha256:01");
     }
 
     #[test]
