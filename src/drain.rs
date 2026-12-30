@@ -56,16 +56,19 @@ fn finished(pod: &Pod) -> bool {
     )
 }
 
-/// Which pods to evict, or why the drain must not start. Mirrors kubectl: static (mirror) pods and
-/// pods already terminating are left alone; DaemonSet pods, pods without a controller and pods with
+fn terminating(pod: &Pod) -> bool {
+    pod.metadata.deletion_timestamp.is_some()
+}
+
+/// Which pods must leave the node, or why the drain must not start. Mirrors kubectl: static (mirror)
+/// pods are left alone; pods already terminating are only waited for; DaemonSet pods, pods without a controller and pods with
 /// emptyDir data are refused unless the matching box is ticked.
 pub fn plan(pods: &[Pod], opts: DrainOpts) -> Result<Vec<Pod>, String> {
     let (mut victims, mut refused) = (Vec::new(), Vec::new());
     for pod in pods {
-        if pod.metadata.deletion_timestamp.is_some()
-            || pod
-                .annotations()
-                .contains_key("kubernetes.io/config.mirror")
+        if pod
+            .annotations()
+            .contains_key("kubernetes.io/config.mirror")
         {
             continue;
         }
@@ -75,12 +78,12 @@ pub fn plan(pods: &[Pod], opts: DrainOpts) -> Result<Vec<Pod>, String> {
             .iter()
             .find(|o| o.controller == Some(true));
         if controller.is_some_and(|o| o.kind == "DaemonSet") {
-            if !opts.ignore_daemonsets {
+            if !opts.ignore_daemonsets && !terminating(pod) {
                 refused.push(format!("{who} (DaemonSet, tick Ignore DaemonSets)"));
             }
             continue; // a DaemonSet pod is never evicted: it would be recreated on the same node
         }
-        if !finished(pod) {
+        if !finished(pod) && !terminating(pod) {
             if controller.is_none() && !opts.force {
                 refused.push(format!("{who} (no controller, tick Force)"));
                 continue;
@@ -122,6 +125,7 @@ fn code(e: &kube::Error) -> Option<u16> {
 }
 
 /// Evict (or delete) one pod, retrying while a PodDisruptionBudget says 429, then wait until it is gone.
+/// A pod that is already terminating is only waited for.
 async fn evict_one(client: Client, pod: Pod, opts: DrainOpts) -> Result<(), String> {
     let (ns, name) = (pod.namespace().unwrap_or_default(), pod.name_any());
     let api: Api<Pod> = Api::namespaced(client, &ns);
@@ -135,7 +139,7 @@ async fn evict_one(client: Client, pod: Pod, opts: DrainOpts) -> Result<(), Stri
         delete_options: Some(this_pod.clone()),
         ..Default::default()
     };
-    loop {
+    while !terminating(&pod) {
         let result = if opts.disable_eviction {
             api.delete(&name, &this_pod).await.map(|_| ())
         } else {
@@ -349,5 +353,37 @@ mod tests {
                 "{sent:?}"
             );
         }
+    }
+
+    const TERMINATING: &str = r#", "deletionTimestamp": "2026-01-01T00:00:00Z""#;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_terminating_pod_is_waited_for_but_not_evicted() {
+        let mut polls = 0;
+        let (said, sent) = drained(DrainOpts::default(), move |_, uri| {
+            if uri.contains("fieldSelector") {
+                return crate::fake::list("Pod", &[&json("old", TERMINATING)]);
+            }
+            polls += 1;
+            match polls {
+                1..=3 => (200, json("old", TERMINATING)),
+                _ => crate::fake::status(404, "gone"),
+            }
+        })
+        .await;
+        assert_eq!(said, "n1 drained (1 pods)");
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_is_not_drained_while_a_pod_still_terminates() {
+        let (said, _) = drained(DrainOpts::default(), |_, uri| {
+            if uri.contains("fieldSelector") {
+                return crate::fake::list("Pod", &[&json("old", TERMINATING)]);
+            }
+            (200, json("old", TERMINATING))
+        })
+        .await;
+        assert!(said.contains("still terminating"), "{said}");
     }
 }
