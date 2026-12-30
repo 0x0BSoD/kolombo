@@ -430,6 +430,37 @@ async fn answered<T>(
     }
 }
 
+/// List everything in pages, so that no single answer grows with the cluster: each page has the
+/// time limit to itself, and the API server never has to build one huge response.
+async fn list_all<T: Clone, F>(
+    params: &ListParams,
+    page: impl Fn(ListParams) -> F,
+) -> Result<Vec<T>, kube::Error>
+where
+    F: Future<Output = Result<kube::api::ObjectList<T>, kube::Error>>,
+{
+    let mut params = params.clone().limit(500);
+    let mut items = Vec::new();
+    loop {
+        match answered(page(params.clone())).await {
+            Ok(list) => {
+                items.extend(list.items);
+                match list.metadata.continue_.filter(|token| !token.is_empty()) {
+                    Some(token) => params.continue_token = Some(token),
+                    None => return Ok(items),
+                }
+            }
+            // the snapshot behind the pages is gone: once more, in one piece
+            Err(kube::Error::Api(e)) if e.code == 410 && params.continue_token.is_some() => {
+                items.clear();
+                params.continue_token = None;
+                params.limit = None;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 async fn fetch_metrics(
     client: &Client,
     ns: Option<&str>,
@@ -7217,5 +7248,38 @@ mod tests {
         assert!(too_small(Rect::new(0, 0, 79, 40)));
         assert!(too_small(Rect::new(0, 0, 120, 19)));
         assert!(!too_small(Rect::new(0, 0, 80, 20)));
+    }
+
+    #[tokio::test]
+    async fn a_long_list_is_read_in_pages() {
+        let page = |name: &str, more: &str| {
+            let body = format!(
+                r#"{{"apiVersion": "v1", "kind": "PodList", "metadata": {{"continue": "{more}"}}, "items": [{{"metadata": {{"name": "{name}"}}}}]}}"#
+            );
+            Some((200, body))
+        };
+        let names = async |client: Client| {
+            let api = Api::<Pod>::all(client);
+            let page = |p: ListParams| {
+                let api = api.clone();
+                async move { api.list(&p).await }
+            };
+            let found = list_all(&ListParams::default(), page).await.unwrap();
+            found.iter().map(|p| p.name_any()).collect::<Vec<_>>()
+        };
+        let whole = crate::fake::client(move |uri| {
+            assert!(uri.contains("limit=500"), "{uri}");
+            match uri.contains("continue=next") {
+                false => page("a", "next"),
+                true => page("b", ""),
+            }
+        });
+        assert_eq!(names(whole).await, ["a", "b"]);
+        let expired = crate::fake::client(move |uri| match uri {
+            u if u.contains("continue=") => Some(crate::fake::status(410, "too old")),
+            u if u.contains("limit=") => page("a", "next"),
+            _ => page("all", ""),
+        });
+        assert_eq!(names(expired).await, ["all"]);
     }
 }

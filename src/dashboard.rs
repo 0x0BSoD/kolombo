@@ -242,8 +242,12 @@ where
     K: Resource<DynamicType = ()> + Clone + DeserializeOwned + Debug,
 {
     let api = Api::<K>::all(client.clone());
-    match crate::answered(api.list(&ListParams::default())).await {
-        Ok(l) => l.items,
+    let page = |p: ListParams| {
+        let api = api.clone();
+        async move { api.list(&p).await }
+    };
+    match crate::list_all(&ListParams::default(), page).await {
+        Ok(items) => items,
         Err(e) => {
             errors.push(crate::tidy_error(&format!("{what}: {e}")));
             vec![]
