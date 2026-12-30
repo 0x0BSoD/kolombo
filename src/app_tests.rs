@@ -1205,3 +1205,42 @@ fn a_delete_names_the_whole_object() {
         assert!(h.screen().contains(" Yes "), "{}", h.screen());
     });
 }
+
+#[test]
+fn marked_rows_are_deleted_and_nothing_else_is() {
+    with_app(false, |h| {
+        h.row("apps");
+        h.key(KeyCode::Enter);
+        h.row("web-1");
+        let (store, mut writer) = reflector::store();
+        for name in ["web-1", "web-2", "web-3"] {
+            let pod: Pod = serde_yaml_ng::from_str(&POD.replace("web-1", name)).unwrap();
+            writer.apply_watcher_event(&watcher::Event::Apply(pod));
+        }
+        let pods = views::listing_mut(&mut h.app.stack).pods.as_mut();
+        pods.unwrap().store = store;
+        h.frame();
+        h.key(KeyCode::Char(' '));
+        h.key(KeyCode::Char('j'));
+        h.key(KeyCode::Char(' '));
+        h.ctrl('d');
+        assert!(h.screen().contains("Delete 2 "), "{}", h.screen());
+        assert!(h.sent.lock().unwrap().is_empty(), "not before the answer");
+        h.key(KeyCode::Char('y'));
+        let sent = h.sent.clone();
+        h.until("two requests", |_, _| sent.lock().unwrap().len() >= 2);
+        std::thread::sleep(Duration::from_millis(50)); // a third one would be there by now
+        let mut sent: Vec<_> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r.0, r.1))
+            .collect();
+        sent.sort();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        for (request, pod) in sent.iter().zip(["web-1", "web-3"]) {
+            let expected = format!("DELETE /api/v1/namespaces/apps/pods/{pod}");
+            assert!(request.trim_end_matches('?') == expected, "{sent:?}");
+        }
+    });
+}
