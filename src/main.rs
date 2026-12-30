@@ -2109,8 +2109,14 @@ async fn main() -> anyhow::Result<()> {
             Err(_) => debug(|| "server version: no answer in 10s".into()),
         }
     }
+    let in_namespace = namespace.is_some();
     if let Some(ns) = namespace {
         state.namespace = Some(ns);
+        if resource.is_none() {
+            let pods = resources::find(&resources::builtin(), "", "pods");
+            state.resource = pods.unwrap_or_default();
+            state.open = state::Level::Resource;
+        }
     }
     if let Some(query) = resource {
         debug(|| "discovering resource types".into());
@@ -2128,6 +2134,18 @@ async fn main() -> anyhow::Result<()> {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow::anyhow!("unknown resource type: {query}"))?;
+        match info.target() {
+            // both need something that only the running UI has
+            resources::Target::Apply | resources::Target::PortForwards => {
+                anyhow::bail!(
+                    "{0} cannot be opened at startup: type :{0} in the UI",
+                    info.name
+                )
+            }
+            // everywhere, not in the namespace of the last run
+            resources::Target::Issues if !in_namespace => state.namespace = None,
+            _ => {}
+        }
         state.open = match info.target() {
             resources::Target::Dashboard => state::Level::Dashboard,
             resources::Target::Namespaces => state::Level::Namespaces,
@@ -4202,10 +4220,17 @@ impl<'a> App<'a> {
                     let list = Listing::view(Some(pods), self.state.sort.resource);
                     self.stack.push(list);
                 }
+                resources::Target::Helm => {
+                    let ns = self.state.namespace.as_deref();
+                    let helm = helm::HelmView::open(rt, client, ns);
+                    self.stack.push(View::Helm(helm));
+                }
+                resources::Target::Issues => {
+                    let issues = issues::Issues::open(rt, client, self.state.namespace.clone());
+                    self.stack.push(View::Issues(Box::new(issues)));
+                }
                 resources::Target::Namespaces
                 | resources::Target::Dashboard
-                | resources::Target::Helm
-                | resources::Target::Issues
                 | resources::Target::Apply
                 | resources::Target::PortForwards => {}
                 resources::Target::Generic => {

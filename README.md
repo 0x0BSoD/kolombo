@@ -147,7 +147,7 @@ cargo run --release
 
 Run the tests with `cargo test`.
 
-Options: `-n NAMESPACE` starts in a namespace, a resource name or alias starts on that list, and
+Options: `-n NAMESPACE` starts on the pods of a namespace, a resource name or alias starts on that list, and
 `--readonly` refuses every action that changes the cluster (delete, create, scale, restart, edit,
 cordon, drain, shell, debug, apply, rollback, plugins, Flux). The header shows a `READ-ONLY` badge. Port forwards still work.
 `--debug` prints the connection steps (context, server, auth plugin, server version) to stderr before

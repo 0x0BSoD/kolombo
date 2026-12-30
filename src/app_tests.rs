@@ -1164,3 +1164,19 @@ fn a_notice_waits_until_the_search_is_typed() {
         assert!(matches!(h.app.modal, Some(Modal::Notice(_))));
     });
 }
+
+#[test]
+fn helm_and_issues_can_be_the_first_screen() {
+    with_app(false, |h| {
+        for (name, crumbs) in [("helm", "Helm releases"), ("issues", "Issues")] {
+            let all = h.app.resource_types.get();
+            let found = resources::matches(&all, name, &SkimMatcherV2::default()); // as main does
+            h.app.state.resource = found[0].clone();
+            h.app.state.open = state::Level::Resource;
+            h.app.stack.truncate(1);
+            h.app.reopen();
+            h.frame();
+            assert_eq!(h.crumbs(), crumbs);
+        }
+    });
+}
