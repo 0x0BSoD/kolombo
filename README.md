@@ -218,6 +218,8 @@ Missing fields fall back to defaults and a damaged file is ignored, so it is saf
 - Drain deletes pods. `Force` together with `Disable eviction` bypasses every safety check.
 - `:issues` watches every pod, workload and Job it covers, which is heavy on large clusters. It only
   runs while the view is open.
+- The dashboard lists every pod, workload, node and event again every 10 seconds, in pages of 500.
+  On a large cluster, leave another view open instead.
 - A node's pod count needs a watch on every pod in the cluster, which is heavy on very large
   clusters. It only runs while the node list is open.
 - A type without a view of its own shows the server's printer columns, as `kubectl get` does. They
