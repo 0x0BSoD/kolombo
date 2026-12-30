@@ -381,7 +381,9 @@ fn a_finished_switch_waits_until_nothing_is_open() {
     with_app(false, |h| {
         h.row("apps");
         h.app.switch_to("kolombo-test-no-such-context".into());
-        std::thread::sleep(Duration::from_millis(200));
+        h.until("the answer", |app, _| {
+            app.switching.as_ref().is_some_and(|s| s.task.is_finished())
+        });
         h.key(KeyCode::Char('/'));
         assert!(h.app.switched().is_none() && h.app.switching.is_some());
         h.key(KeyCode::Enter);
