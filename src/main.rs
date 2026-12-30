@@ -455,7 +455,8 @@ async fn list_all<T: Clone, F>(
 where
     F: Future<Output = Result<kube::api::ObjectList<T>, kube::Error>>,
 {
-    let mut params = params.clone().limit(500);
+    let mut params = params.clone();
+    params.limit.get_or_insert(500);
     let mut items = Vec::new();
     loop {
         match answered(page(params.clone())).await {

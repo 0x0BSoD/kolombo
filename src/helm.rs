@@ -224,9 +224,10 @@ async fn changed(
     if now == *seen {
         return Ok(None);
     }
+    let params = params.limit(50); // up to 1 MiB each
     let secrets = crate::list_all(&params, |p| {
         let api = api.clone();
-        async move { api.list(&p.limit(50)).await } // up to 1 MiB each
+        async move { api.list(&p).await }
     });
     let secrets = secrets.await?;
     *seen = now;
@@ -237,8 +238,8 @@ async fn changed(
 struct Snapshot {
     ready: bool,
     error: Option<String>,
-    releases: Vec<Release>,
-    secrets: Arc<Vec<Secret>>, // every revision, decoded only when a history is opened
+    releases: Arc<Vec<Release>>, // a frame clones the pointer, not the manifests
+    secrets: Arc<Vec<Secret>>,   // every revision, decoded only when a history is opened
 }
 
 fn status_color(s: &str) -> Color {
@@ -304,7 +305,7 @@ impl HelmView {
                         *out.lock().unwrap() = Snapshot {
                             ready: true,
                             error: None,
-                            releases,
+                            releases: Arc::new(releases),
                             secrets,
                         };
                     }
@@ -607,7 +608,7 @@ mod tests {
             snap: Arc::new(Mutex::new(Snapshot {
                 ready: true,
                 error: None,
-                releases: latest(&secrets),
+                releases: Arc::new(latest(&secrets)),
                 secrets: Arc::new(secrets),
             })),
             task: rt.spawn(async {}),
